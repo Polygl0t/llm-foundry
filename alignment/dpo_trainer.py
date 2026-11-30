@@ -229,6 +229,7 @@ def main(args):
         max_length=args.max_length,
         truncation_mode=args.truncation_mode,
         padding_free=args.padding_free,
+        activation_offloading=args.activation_offloading,
         precompute_ref_log_probs=args.precompute_ref_log_probs,
         precompute_ref_batch_size=args.precompute_ref_batch_size
         if args.precompute_ref_batch_size
@@ -419,6 +420,17 @@ if __name__ == "__main__":
         "--padding_free",
         action="store_true",
         help="If set, use padding-free training to reduce memory overhead.",
+    )
+    parser.add_argument(
+        "--activation_offloading",
+        action="store_true",
+        help=(
+            "If set, offload the autograd-saved activations of the policy to CPU and fetch "
+            "them back during the backward (TRL's DPOConfig.activation_offloading, applied "
+            "around training_step). Trades host<->device bandwidth for GPU memory: it does "
+            "not shrink the forward's own peak, only what stays resident between the "
+            "forward and the backward. Pairs well with --gradient_checkpointing."
+        ),
     )
     # Reference precompute options
     parser.add_argument(
