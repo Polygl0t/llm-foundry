@@ -3,7 +3,6 @@ Utilities for generating and saving traces of CodeAgent executions.
 """
 
 import contextlib
-import glob
 import hashlib
 import importlib.resources
 import io
@@ -17,7 +16,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import datasets
 import yaml
 from grader import AnswerSpec, grade_answer
 from grader import compare_answer as compare_answer
@@ -52,6 +50,8 @@ while not (_REPO_ROOT / "pyproject.toml").exists() and _REPO_ROOT.parent != _REP
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from shared.dataset_loader import DatasetLoader  # noqa: E402
+from shared.io import append_jsonl  # noqa: E402
 from shared.triton_cache import TRITON_CACHE_CLEANUP_AGE as TRITON_CACHE_CLEANUP_AGE  # noqa: E402
 from shared.triton_cache import setup_triton_cache as setup_triton_cache  # noqa: E402
 
@@ -61,9 +61,6 @@ logger = logging.getLogger("AgentTraceRecorder")
 # Constants for trace completion status
 TRACE_STATUS_SUCCESS = "success"
 TRACE_STATUS_FAIL = "fail"
-
-# Supported file formats for dataset loading
-_FILE_FORMATS = {".jsonl": "json", ".json": "json", ".parquet": "parquet"}
 
 # Maximum number of JSON objects per consolidated output file before rotation
 DEFAULT_MAX_ENTRIES_PER_FILE = 50_000
@@ -378,30 +375,7 @@ def load_dataset(
     """
     path_str = str(path)
 
-    # Load the dataset
-    if os.path.isdir(path_str):
-        # Directory: pick first matching format
-        for ext, fmt in _FILE_FORMATS.items():
-            files = sorted(glob.glob(os.path.join(path_str, f"*{ext}")))
-            if files:
-                dataset = datasets.load_dataset(
-                    fmt, data_files=files, split="train", num_proc=len(files), cache_dir=cache_dir
-                )
-                break
-        else:
-            raise ValueError(f"No .jsonl or .parquet files found in '{path_str}'.")
-
-    elif os.path.isfile(path_str):
-        ext = Path(path_str).suffix.lower()
-        fmt = _FILE_FORMATS.get(ext)
-        if fmt is None:
-            raise ValueError(f"Unsupported file format '{ext}'. Expected .jsonl or .parquet.")
-        dataset = datasets.load_dataset(
-            fmt, data_files=path_str, split="train", cache_dir=cache_dir
-        )
-    else:
-        # HuggingFace Hub
-        dataset = datasets.load_dataset(path_str, split="train", cache_dir=cache_dir)
+    dataset = DatasetLoader(path_str, cache_dir=cache_dir).load()
 
     if len(dataset) == 0:
         raise ValueError("Dataset is empty.")
@@ -1027,8 +1001,7 @@ def append_metadata_entry(
         "has_ground_truth": trace.ground_truth is not None,
         "error": trace.error,
     }
-    with open(metadata_path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    append_jsonl(metadata_path, entry)
 
 
 def load_metadata_entries(output_dir: Path) -> dict[str, dict[str, Any]]:

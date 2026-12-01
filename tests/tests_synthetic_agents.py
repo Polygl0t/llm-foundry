@@ -506,8 +506,8 @@ def test_load_dataset_reads_directory_of_jsonl_shards():
 
 def test_load_dataset_rejects_unsupported_file_format():
     with tempfile.TemporaryDirectory() as tmpdir:
-        bad_path = os.path.join(tmpdir, "data.csv")
-        Path(bad_path).write_text("col1,col2\na,b\n")
+        bad_path = os.path.join(tmpdir, "data.xml")
+        Path(bad_path).write_text("<a/>")
         try:
             load_dataset(path=bad_path, prompt_column="prompt", cache_dir=tmpdir)
             raise AssertionError("Unsupported format should raise ValueError")

@@ -25,6 +25,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from shared.dataset_loader import DatasetLoader as DatasetLoader  # noqa: E402
+from shared.io import append_jsonl  # noqa: E402
 from shared.logging import get_logger as get_logger  # noqa: E402
 from shared.triton_cache import TRITON_CACHE_CLEANUP_AGE as TRITON_CACHE_CLEANUP_AGE  # noqa: E402
 from shared.triton_cache import setup_triton_cache as setup_triton_cache  # noqa: E402
@@ -201,8 +202,7 @@ def save_samples(
         record["chunk"] = chunk
     if metadata:
         record["metadata"] = metadata
-    with open(output_file, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record) + "\n")
+    append_jsonl(output_file, record)
 
 
 def run_rollouts(
@@ -448,8 +448,7 @@ def save_cai_sample(
         "revisions": cai_result["revisions"],
         "metadata": metadata,
     }
-    with open(output_file, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    append_jsonl(output_file, record)
 
 
 def run_cai_rollouts(

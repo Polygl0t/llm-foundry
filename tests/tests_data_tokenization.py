@@ -237,6 +237,14 @@ def test_02_read_metadata_parses_key_value_strings():
         assert make_validation_split.read_metadata(meta_path) == {"Samples": 10, "Tokens": 40}
 
 
+def test_02b_save_metadata_creates_dir_returns_path_and_round_trips():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out_dir = os.path.join(tmpdir, "nested", "out")
+        meta_path = save_metadata(out_dir, Samples=10, Tokenizer="toy")
+        assert meta_path == os.path.join(out_dir, ".metadata")
+        assert make_validation_split.read_metadata(meta_path) == {"Samples": 10, "Tokenizer": "toy"}
+
+
 def test_03_get_files_from_dirs_returns_sorted_json_files():
     with tempfile.TemporaryDirectory() as tmpdir:
         for name in ["b.jsonl", "a.jsonl", "skip.txt"]:

@@ -26,6 +26,7 @@ from router_aux_loss import (  # noqa: E402
 )
 
 from shared.logging import get_logger as get_logger  # noqa: E402
+from shared.metadata import save_metadata as save_metadata  # noqa: E402
 
 
 def setup_distributed_state(logger: logging.Logger):
@@ -460,16 +461,6 @@ def load_dataset_from_disk(path, *, validate_column=None):
     return dataset
 
 
-def write_metadata(output_dir, **kwargs):
-    """Write `key: value` lines to `<output_dir>/.metadata`."""
-    os.makedirs(output_dir, exist_ok=True)
-    path = os.path.join(output_dir, ".metadata")
-    with open(path, "w") as f:
-        for key, value in kwargs.items():
-            f.write(f"{key}: {value}\n")
-    return path
-
-
 def save_dataset_to_disk(dataset, output_dir, *, metadata=None, overwrite=False):
     """Materialise a dataset into `output_dir` via `Dataset.save_to_disk`.
 
@@ -502,7 +493,7 @@ def save_dataset_to_disk(dataset, output_dir, *, metadata=None, overwrite=False)
     dataset.save_to_disk(output_dir)
 
     if metadata:
-        write_metadata(output_dir, **metadata)
+        save_metadata(output_dir, **metadata)
 
     return output_dir
 

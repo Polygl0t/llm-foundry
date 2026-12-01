@@ -2,7 +2,6 @@
 Shared utilities for tokenization and packing scripts.
 """
 
-import os
 import sys
 from pathlib import Path
 
@@ -17,12 +16,5 @@ from shared.files import infer_file_features as infer_file_features  # noqa: E40
 from shared.files import list_matching_files as list_matching_files  # noqa: E402
 from shared.logging import get_logger as get_logger  # noqa: E402
 from shared.metadata import read_metadata as read_metadata  # noqa: E402
+from shared.metadata import save_metadata as save_metadata  # noqa: E402
 from shared.save_dataset import save_dataset as save_dataset  # noqa: E402
-
-
-def save_metadata(output_dir, **kwargs):
-    """Write key-value metadata to `<output_dir>/.metadata`."""
-    os.makedirs(output_dir, exist_ok=True)
-    with open(os.path.join(output_dir, ".metadata"), "w") as f:
-        for key, value in kwargs.items():
-            f.write(f"{key}: {value}\n")

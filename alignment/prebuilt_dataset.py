@@ -37,8 +37,8 @@ from utils import (
     load_training_dataset,
     resolve_prebuilt_dataset,
     save_dataset_to_disk,
+    save_metadata,
     setup_distributed_state,
-    write_metadata,
 )
 
 # Raw shard formats the alignment trainers can read (see their `--dataset_type`).
@@ -514,7 +514,7 @@ def build_prebuilt_dataset(
         "created_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
     }
 
-    write_metadata(output_dir, **result)
+    save_metadata(output_dir, **result)
 
     # Cheap self-check: what was just written must be readable by the same resolver the
     # trainers use, so a builder/reader layout drift fails here instead of 40 minutes

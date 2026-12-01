@@ -2,7 +2,6 @@
 Shared utilities for tokenizer training scripts.
 """
 
-import glob
 import json
 import os
 import sys
@@ -82,25 +81,12 @@ def load_text_dataset(path: str, data_type: str, cache_dir: str | None = None, n
     Returns:
         A `datasets.Dataset` with `split="train"`.
     """
-    import datasets as _datasets
+    from shared.dataset_loader import DatasetLoader
 
-    valid = ["txt", "jsonl", "parquet", "csv"]
-    if data_type not in valid:
-        raise ValueError(f"Invalid data_type '{data_type}'. Must be one of {valid}.")
-
-    if os.path.isdir(path):
-        data_files = glob.glob(os.path.join(path, f"*.{data_type}"))
-        if not data_files:
-            raise ValueError(f"No .{data_type} files found in '{path}'.")
-    elif os.path.isfile(path):
-        data_files = [path]
-    else:
+    if not (os.path.isdir(path) or os.path.isfile(path)):
         raise ValueError(f"Invalid path: '{path}'. Must be an existing file or directory.")
 
-    hf_type = "text" if data_type == "txt" else "json" if data_type == "jsonl" else data_type
-    return _datasets.load_dataset(
-        hf_type, data_files=data_files, split="train", cache_dir=cache_dir, num_proc=num_proc
-    )
+    return DatasetLoader(path, cache_dir=cache_dir, num_proc=num_proc, file_type=data_type).load()
 
 
 def update_tokenizer_config(output_dir: str, **fields: Any) -> None:

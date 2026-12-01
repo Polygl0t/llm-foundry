@@ -171,6 +171,15 @@ def test_save_samples_appends_jsonl_with_chunk_and_metadata():
         assert get_starting_row(output_path, row_start=None) == 2
 
 
+def test_save_samples_keeps_unicode_unescaped():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        output_path = os.path.join(tmpdir, "output.jsonl")
+        save_samples(output_path, row=0, seed_text="Olá", rollouts=["ótimo"], metadata={})
+
+        assert "Olá" in Path(output_path).read_text(encoding="utf-8")
+        assert _read_jsonl(output_path)[0]["seed_text"] == "Olá"
+
+
 def test_save_cai_sample_preserves_nested_results_metadata_and_unicode():
     with tempfile.TemporaryDirectory() as tmpdir:
         output_path = os.path.join(tmpdir, "cai_output.jsonl")
@@ -293,8 +302,8 @@ def test_dataset_loader_shuffle_is_seeded_and_optional():
 
 def test_dataset_loader_rejects_unsupported_files_and_empty_directories():
     with tempfile.TemporaryDirectory() as tmpdir:
-        bad_path = os.path.join(tmpdir, "data.csv")
-        Path(bad_path).write_text("col1,col2\na,b\n")
+        bad_path = os.path.join(tmpdir, "data.xml")
+        Path(bad_path).write_text("<a/>")
 
         try:
             DatasetLoader(path=bad_path, cache_dir=tmpdir).load()
@@ -307,6 +316,24 @@ def test_dataset_loader_rejects_unsupported_files_and_empty_directories():
         try:
             DatasetLoader(path=empty_dir, cache_dir=tmpdir).load()
             raise AssertionError("Empty directory should raise ValueError")
+        except ValueError as error:
+            assert "No .jsonl or .parquet" in str(error)
+
+
+def test_dataset_loader_reads_txt_and_csv_and_honours_file_type():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        txt_dir = os.path.join(tmpdir, "txt_dir")
+        os.makedirs(txt_dir)
+        Path(txt_dir, "a.txt").write_text("hello\nworld\n")
+        csv_path = os.path.join(tmpdir, "data.csv")
+        Path(csv_path).write_text("a,b\n1,2\n")
+
+        assert DatasetLoader(path=csv_path, cache_dir=tmpdir).load_rows() == [{"a": 1, "b": 2}]
+        assert len(DatasetLoader(path=txt_dir, cache_dir=tmpdir, file_type="txt").load()) == 2
+
+        try:
+            DatasetLoader(path=txt_dir, cache_dir=tmpdir).load()
+            raise AssertionError("txt files are not auto-detected in directories")
         except ValueError as error:
             assert "No .jsonl or .parquet" in str(error)
 

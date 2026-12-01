@@ -58,6 +58,14 @@ def write_metadata(metadata_file: str, metadata: dict) -> None:
             f.write(f"{key}: {value}\n")
 
 
+def save_metadata(output_dir: str, **kwargs) -> str:
+    """Write `kwargs` to `<output_dir>/.metadata` (creating the directory) and return that path."""
+    os.makedirs(output_dir, exist_ok=True)
+    metadata_file = os.path.join(output_dir, ".metadata")
+    write_metadata(metadata_file, kwargs)
+    return metadata_file
+
+
 def initialize_or_load_metadata(lang_output_path: str) -> dict:
     """
     Return metadata for a language output folder.
