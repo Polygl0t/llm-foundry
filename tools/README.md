@@ -10,6 +10,8 @@ This folder contains miscellaneous tools, scripts, and helpers for working with 
 - [`benchmark_lm.py`](./benchmark_lm.py) — Benchmark a given LM in terms of throughput and language drift, using vLLM as backend.
 - [`compute_hyperparams.py`](./compute_hyperparams.py) — Compute training hyperparameters like learning rate, batch size, and steps based on model size and training configuration (uses the heuristics from the [DeepSeek LLM scaling laws paper](https://arxiv.org/abs/2401.02954)).
 - [`convert_dataset_to_hf.py`](./convert_dataset_to_hf.py) — Convert JSONL or Parquet dataset shards into a Hugging Face Dataset format and optionally upload it to the Hub.
+- [`convert_gguf.py`](./convert_gguf.py) — Convert a Hugging Face model to GGUF (BF16) and quantize it (Q8_0, Q4_K_M) with llama.cpp, then check the GGUF tokenizer against the Hugging Face one.
+- [`convert_hf_to_gguf_spm.py`](./convert_hf_to_gguf_spm.py) — Wrapper around llama.cpp's `convert_hf_to_gguf.py` that exports SentencePiece-style BPE (Metaspace) tokenizers, such as Tucano's. Usually called by `convert_gguf.py`.
 - [`count_tokens.py`](./count_tokens.py) — Create token count reports for a pretraining corpus.
 - [`distributed_test.py`](./distributed_test.py) — GPU Communication Benchmark / LLM Gradient All-Reduce Simulation.
 - [`download.py`](./download.py) — Download and cache Hugging Face repositories using patterns and authentication.
@@ -21,6 +23,8 @@ This folder contains miscellaneous tools, scripts, and helpers for working with 
 - [`marvin_create_workspace.sh`](./slurm/marvin_create_workspace.sh) — Allocate a workspace and clone the repo on the Marvin HPC cluster.
 - [`parse_run.py`](./parse_run.py) — Parse and summarize distributed training logs and emissions files.
 - [`pdf2markdown.sh`](./slurm/pdf2markdown.sh) — Example SLURM batch job for converting PDFs to Markdown using Marker.
+- [`quantize.sh`](./slurm/quantize.sh) — SLURM batch script that quantizes model folders to FP8 (`quantize_fp8.py`) and GGUF (`convert_gguf.py`).
+- [`quantize_fp8.py`](./quantize_fp8.py) — Quantize a Hugging Face model to Fine-grained FP8 (E4M3, block-wise scales) and save it as a regular HF checkpoint.
 - [`rendezvous_preflight.py`](./rendezvous_preflight.py) — Check whether all nodes can reach the multi-node rendezvous port before launching a distributed training job.
 - [`reset_weights.py`](./reset_weights.py) — Reset selected model weights while optionally preserving or saving the modified model.
 - [`resize_embedding_layer.py`](./resize_embedding_layer.py) — Validate and resize a model embedding layer to match tokenizer vocabulary size.
@@ -120,6 +124,49 @@ Main parameters:
 - `--new_repo_id`: optional Hugging Face repo to upload the dataset.
 - `--private`: mark the created repo as private.
 - `--token`: Hugging Face token (defaults to `HF_TOKEN`).
+
+### `convert_gguf.py`
+Convert a Hugging Face model to GGUF (BF16) and quantize it with llama.cpp (CPU only). The BF16 file is both an output and the source of every quantized file. Afterwards, the GGUF tokenizer is compared against the Hugging Face tokenizer on a few probe strings. Requires a llama.cpp checkout with `llama-quantize` and `llama-tokenize` built (see the installation steps in the script's docstring).
+
+Example:
+```bash
+export LLAMA_CPP_DIR=$PWD/llama.cpp
+
+# writes <out>/<name>-{BF16,Q8_0,Q4_K_M}.gguf
+python tools/convert_gguf.py checkpoints/my-model gguf_out --types BF16 Q8_0 Q4_K_M
+
+# one folder per type next to the model: my-model-BF16/, my-model-Q8_0/, my-model-Q4_K_M/
+python tools/convert_gguf.py checkpoints/my-model checkpoints/my-model --per-type-dirs
+```
+
+Main parameters:
+- `model_dir`: folder holding the source HF model.
+- `output_dir`: where to write the `.gguf` files.
+- `--per-type-dirs`: treat `output_dir` as a prefix, writing each type to `output_dir-<TYPE>/`.
+- `--name`: file stem (default: model folder name).
+- `--types`: GGUF types to produce, from `BF16`, `Q8_0`, `Q4_K_M` (default: all).
+- `--llama-cpp-dir`: llama.cpp checkout with `build/bin/llama-quantize` (default: `$LLAMA_CPP_DIR`).
+- `--threads`: threads for `llama-quantize` (default: `$SLURM_CPUS_PER_TASK` or all cores).
+- `--overwrite`: rebuild files that already exist.
+- `--skip-tokenizer-check`: do not compare GGUF and HF tokenization.
+
+Sampling defaults from the model's `generation_config.json` are copied into the GGUF metadata, so edit that file before converting. SentencePiece-style BPE tokenizers (Metaspace pre-tokenizer) are exported with `convert_hf_to_gguf_spm.py`, which must sit next to this script.
+
+### `convert_hf_to_gguf_spm.py`
+Run llama.cpp's `convert_hf_to_gguf.py` with a SentencePiece-style BPE tokenizer export (Metaspace pre-tokenizer, byte fallback), which the stock converter cannot handle ("BPE pre-tokenizer was not recognized"). Models whose tokenizer has no Metaspace pre-tokenizer go through the stock converter unchanged. It patches llama.cpp internals and is only tested against the llama.cpp commit pinned in `convert_gguf.py`. Usually called by `convert_gguf.py`.
+
+Example:
+```bash
+python tools/convert_hf_to_gguf_spm.py \
+  --llama-cpp-dir $LLAMA_CPP_DIR \
+  checkpoints/my-model \
+  --outtype bf16 \
+  --outfile my-model-BF16.gguf
+```
+
+Main parameters:
+- `--llama-cpp-dir`: llama.cpp checkout (required).
+- All other arguments (e.g., `MODEL_DIR`, `--outtype`, `--outfile`, `--no-mtp`) are forwarded to llama.cpp's `convert_hf_to_gguf.py`.
 
 ### `count_tokens.py`
 Generate token counts for a tokenized dataset.
@@ -299,6 +346,24 @@ Key variables to customize inside the script:
 - `OUTPUT_DIR`: directory for Markdown output.
 - `NUM_DEVICES` / `NUM_WORKERS`: GPUs and workers used by the job.
 - `CLEAN_CACHE`: whether to clean the HF cache after completion.
+
+### `quantize_fp8.py`
+Quantize a Hugging Face model to Fine-grained FP8 (E4M3, block-wise scales). Weights are quantized on the GPU while loading and saved as a regular HF checkpoint carrying its own `quantization_config`; tokenizer files are copied verbatim. `lm_head` and linear layers whose shape is not a multiple of the block size stay in bf16. Needs one GPU.
+
+Example:
+```bash
+python tools/quantize_fp8.py checkpoints/my-model checkpoints/my-model-FP8 --block-size 128
+```
+
+Main parameters:
+- `model_dir`: folder holding the source (bf16/fp16) HF model.
+- `output_dir`: where to write the FP8 checkpoint.
+- `--block-size`: square weight block sharing one scale; `0` = one scale per tensor (default: `128`).
+- `--modules-to-not-convert`: module names kept in high precision (default: `lm_head`).
+- `--dtype`: dtype of the non-quantized tensors (default: `bfloat16`).
+- `--device-map`: `cuda` = one GPU, `auto` = all visible GPUs (default: `cuda`).
+- `--max-shard-size`: safetensors shard size (default: `5GB`).
+- `--overwrite`: replace `output_dir` if it already holds a model.
 
 ### `rendezvous_preflight.py`
 Check whether all nodes can reach the multi-node rendezvous port (both torchrun's elastic store and c10d's own TCPStore are built on a `TCPStore` served by rank 0's node), so a misconfigured job fails in seconds instead of after the full rendezvous timeout.
