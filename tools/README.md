@@ -334,7 +334,8 @@ python tools/parse_run.py \
 Main parameters:
 - `--log`: path to training log file.
 - `--emissions`: path to emissions CSV file.
-- `--nodes`: number of training nodes used.
+- `--nodes`: number of training nodes used. The emissions CSV is written by a tracker that measures one node (the master's), so its energy and emissions are scaled by this value.
+- `--cpus-per-node`: CPU threads per node (default 288, JUPITER Booster). CSVs from older runs have a job-wide `cpu_count` (`nodes × 288`) and a CPU energy that was already summed over all nodes; `parse_run.py` divides it by `cpu_count / cpus-per-node` before scaling by `--nodes`. Use `0` to disable.
 - `--output-dir`: output directory for parsed files.
 - `--plot`: generate PNG plots for statistics.
 

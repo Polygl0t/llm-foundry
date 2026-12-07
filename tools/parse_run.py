@@ -334,12 +334,33 @@ def plot_stats(entries, split_name, plots_dir):
     print(f"Written: {out_dir}/  ({len(numeric_fields)} plots)")
 
 
-def compute_emissions(emissions_path, num_nodes):
+CPUS_PER_NODE = 288  # JUPITER Booster: 4 x Grace, 72 cores each
+
+
+def _legacy_cpu_scale(cpu_count, cpus_per_node):
+    """
+    Number of nodes that a legacy CSV's CPU term was (wrongly) computed for.
+
+    Older runs let CodeCarbon count the CPUs of the whole SLURM job, so `cpu_count` was
+    `nodes x cores per node` and the CPU power/energy was already job-wide. Returns 1 for
+    CSVs written per node (cpu_count <= cpus_per_node), which need no correction.
+    """
+    if not cpus_per_node or not cpu_count or cpu_count <= cpus_per_node:
+        return 1
+    return max(1, round(cpu_count / cpus_per_node))
+
+
+def compute_emissions(emissions_path, num_nodes, cpus_per_node=CPUS_PER_NODE):
     """
     Compute aggregated emissions metrics from a CodeCarbon emissions CSV.
 
     For each unique run_id, takes the last row (cumulative values), sums across
-    run_ids, then scales energy and emissions by num_nodes.
+    run_ids, then scales energy and emissions by num_nodes. The CSV is written by a
+    tracker that measures one node, so its values are per node.
+
+    CSVs from older runs have a job-wide CPU term (`cpu_count` greater than `cpus_per_node`).
+    Their CPU energy is divided by that factor before the scaling by num_nodes, so the CPU is
+    not counted num_nodes times over. Pass `cpus_per_node=0` to disable this.
 
     Returns a dict with duration_hours, energy_consumed_kwh, co2_emissions_kgco2eq.
     """
@@ -362,9 +383,24 @@ def compute_emissions(emissions_path, num_nodes):
     for run_id in df["run_id"].unique():
         df_run = df[df["run_id"] == run_id]
         last = df_run.iloc[-1]
+        energy = last["energy_consumed"]
+        emissions = last["emissions"]
+
+        scale = _legacy_cpu_scale(last.get("cpu_count"), cpus_per_node)
+        if scale > 1 and energy > 0:
+            cpu_energy = last["cpu_energy"]
+            corrected = energy - cpu_energy * (1 - 1 / scale)
+            print(
+                f"Warning: run_id '{run_id}' has cpu_count={int(last['cpu_count'])} (job-wide); "
+                f"dividing its CPU energy by {scale} ({energy:.2f} -> {corrected:.2f} kWh per node).",
+                file=sys.stderr,
+            )
+            emissions *= corrected / energy
+            energy = corrected
+
         total_duration += last["duration"]
-        total_energy += last["energy_consumed"]
-        total_emissions += last["emissions"]
+        total_energy += energy
+        total_emissions += emissions
 
     total_energy *= num_nodes
     total_emissions *= num_nodes
@@ -454,7 +490,7 @@ def main(args):
                 print(
                     f"--nodes not specified; inferred {num_nodes} node(s) for the emissions calculation."
                 )
-        emissions_info = compute_emissions(args.emissions, num_nodes)
+        emissions_info = compute_emissions(args.emissions, num_nodes, args.cpus_per_node)
 
     metadata["emissions"] = emissions_info
 
@@ -525,6 +561,17 @@ if __name__ == "__main__":
             "Number of nodes used in multi-node training; the energy/emissions of the "
             "emissions CSV are scaled by it. If omitted, it is inferred from the log's "
             "world size and the CSV's gpu_count (an explicit value always wins)."
+        ),
+    )
+    parser.add_argument(
+        "--cpus-per-node",
+        type=int,
+        default=CPUS_PER_NODE,
+        metavar="N",
+        help=(
+            "CPU threads per node (default: %(default)s, JUPITER Booster). Emissions CSVs whose "
+            "`cpu_count` exceeds it come from the old job-wide CPU count and have their CPU "
+            "energy divided accordingly. 0 disables the correction."
         ),
     )
     parser.add_argument(

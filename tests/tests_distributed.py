@@ -2158,6 +2158,84 @@ def test_create_emissions_tracker_offline_mode_uses_offline_tracker():
         shutil.rmtree(tmpdir)
 
 
+def test_create_emissions_tracker_counts_node_local_cpus(monkeypatch):
+    """CodeCarbon must see this node's CPUs, not the SLURM job's `NumCPUs` (nodes x cores)."""
+    import importlib
+
+    import psutil
+
+    try:
+        import codecarbon  # noqa: F401
+    except ImportError:
+        return  # codecarbon not installed, skip test
+
+    from utils import _use_node_local_cpu_count
+
+    modules = [
+        importlib.import_module(name)
+        for name in (
+            "codecarbon.core.util",
+            "codecarbon.core.cpu",
+            "codecarbon.external.hardware",
+            "codecarbon.emissions_tracker",
+        )
+    ]
+    for module in modules:
+        monkeypatch.setattr(module, "count_cpus", lambda: 9216)
+
+    _use_node_local_cpu_count(logging.getLogger("tracker-test-cpus"))
+
+    for module in modules:
+        assert module.count_cpus() == psutil.cpu_count(logical=True)
+
+
+def test_parse_run_compute_emissions_corrects_job_wide_cpu_energy(tmp_path):
+    """Legacy CSVs (cpu_count = nodes x 288) have their CPU energy divided before the node scaling."""
+    try:
+        import pandas as pd
+    except ImportError:
+        return  # pandas not installed, skip test
+
+    sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+    try:
+        from parse_run import compute_emissions
+    finally:
+        sys.path.pop(0)
+
+    def write_csv(cpu_count):
+        path = tmp_path / f"emissions_{cpu_count}.csv"
+        pd.DataFrame(
+            [
+                {
+                    "run_id": "stage",
+                    "duration": 3600.0,
+                    "cpu_count": cpu_count,
+                    "cpu_energy": 32.0,
+                    "gpu_energy": 8.0,
+                    "ram_energy": 0.0,
+                    "energy_consumed": 40.0,
+                    "emissions": 20.0,
+                }
+            ]
+        ).to_csv(path, index=False)
+        return str(path)
+
+    # Per-node CSV: no correction, scaled by the 4 nodes only.
+    per_node = compute_emissions(write_csv(288), num_nodes=4)
+    assert per_node["energy_consumed_kwh"] == 160.0
+
+    # Job-wide CSV from 4 nodes: CPU energy 32 / 4 = 8, so (8 + 8) kWh per node, times 4 nodes.
+    legacy = compute_emissions(write_csv(4 * 288), num_nodes=4)
+    assert legacy["energy_consumed_kwh"] == 64.0
+    assert legacy["co2_emissions_kgco2eq"] == 32.0
+
+    # The correction can be switched off.
+    assert (
+        compute_emissions(write_csv(4 * 288), num_nodes=4, cpus_per_node=0)["energy_consumed_kwh"]
+        == 160.0
+    )
+
+
 def test_initialize_wandb_offline_mode_patches_trainer_wandb():
     """initialize_wandb patches trainer.wandb to point at trackio when offline_mode is True."""
     try:

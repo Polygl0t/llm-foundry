@@ -641,9 +641,51 @@ def initialize_wandb(args):
     )
 
 
+def _use_node_local_cpu_count(logger):
+    """
+    Make CodeCarbon count the CPUs of *this node* instead of the whole SLURM job.
+
+    Under SLURM, `codecarbon.core.util.count_cpus()` parses `scontrol show job` and returns the
+    job's total `NumCPUs` (nodes x cores per node). For a CPU it cannot identify (such as the
+    Grace Neoverse-V2), CodeCarbon then estimates `power = count_cpus() x 3.2 W x 0.5`. The
+    tracker only runs on the master process and measures one node's GPUs and RAM, so a job-wide
+    CPU term is later multiplied by the node count a second time. On a 32-node job this
+    overestimated the energy of a node by about 7x.
+
+    Every module imported `count_cpus` by name, so each reference has to be rebound.
+    """
+    import importlib
+
+    import psutil
+
+    def node_cpu_count():
+        return psutil.cpu_count(logical=True)
+
+    for module_name in (
+        "codecarbon.core.util",
+        "codecarbon.core.cpu",
+        "codecarbon.external.hardware",
+        "codecarbon.emissions_tracker",
+    ):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        if hasattr(module, "count_cpus"):
+            module.count_cpus = node_cpu_count
+        else:
+            logger.warning(
+                f"CodeCarbon module {module_name} has no `count_cpus`; skipping the node-local patch."
+            )
+
+
 def create_emissions_tracker(args, logger):
     """
     Create and start a CodeCarbon EmissionsTracker (or OfflineEmissionsTracker).
+
+    The tracker measures a single node (the master's). Its energy and emissions are per node, and
+    must be multiplied by the number of nodes to get the job total (see `tools/parse_run.py`).
+    CodeCarbon's CPU count is forced to be node-local first (see `_use_node_local_cpu_count`).
 
     When `args.offline_mode` is True (for HPC clusters without internet access on
     compute nodes, which the default EmissionsTracker needs for IP-based geolocation),
@@ -663,6 +705,8 @@ def create_emissions_tracker(args, logger):
         "output_file": "emissions.csv",
         "tracking_mode": "machine",
     }
+
+    _use_node_local_cpu_count(logger)
 
     if args.offline_mode:
         from codecarbon import OfflineEmissionsTracker
@@ -685,6 +729,7 @@ def create_emissions_tracker(args, logger):
         region = getattr(country, "region", None) or "unknown"
 
     logger.info(f"Geo Location: ISO: {country_iso} | Region: {region}")
+    logger.info(f"CodeCarbon CPU count (per node): {tracker._conf.get('cpu_count')}")
 
     tracker.start()
     return tracker
