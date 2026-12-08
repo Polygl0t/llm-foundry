@@ -2,6 +2,8 @@
 Utility helpers for the distributed trainers.
 
 Provides:
+    - configure_runtime:            quiet noisy loggers and set torch.compile (dynamo) limits
+    - parse_cli:                    command-line parser shared by the DDP/FSDP entry points
     - compute_training_schedule:    gradient accumulation steps and step counts
     - setup_triton_cache:           re-exported from shared.triton_cache
     - StructuredTrainingLogger:     structured metadata/stats file writer
@@ -17,6 +19,7 @@ Provides:
     - checkpoint_already_validated: check if a step was already validated
 """
 
+import argparse
 import json
 import logging
 import math
@@ -45,6 +48,50 @@ DISTRIBUTED_TIMEOUT = timedelta(minutes=20)
 # Validation + checkpoint gather normally takes < 2 min; past this, the trainer dumps every
 # thread's stack and exits instead of idling until DISTRIBUTED_TIMEOUT.
 VALIDATION_HANG_TIMEOUT = timedelta(minutes=5)
+
+
+def configure_runtime():
+    """Silence noisy third-party loggers and configure torch.compile; call before any model creation."""
+    # huggingface_hub emits warnings on every HTTP request; bump to ERROR.
+    # httpx logs every single HTTP request at INFO; bump to WARNING.
+    # liger_kernel logs monkey-patch details at INFO; bump to WARNING.
+    logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("liger_kernel").setLevel(logging.WARNING)
+
+    # Prevents recompile limit warnings when transformer layers differ only
+    # by layer_idx (an integer attribute that torch.compile treats as static).
+    import torch._dynamo as _dynamo
+
+    _dynamo.config.allow_unspec_int_on_nn_module = True
+    _dynamo.config.recompile_limit = 32
+
+
+def parse_cli(description):
+    """Parse the `--specs`, `--slurm-job-id` and `--hardware` flags of a trainer entry point."""
+    parser = argparse.ArgumentParser(
+        description=description,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--specs",
+        type=str,
+        required=True,
+        help="The path to the specifications file.",
+    )
+    parser.add_argument(
+        "--slurm-job-id",
+        type=str,
+        required=True,
+        help="The SLURM job id.",
+    )
+    parser.add_argument(
+        "--hardware",
+        type=str,
+        required=True,
+        help="The hardware used for training.",
+    )
+    return parser.parse_args()
 
 
 def load_checkpoint_metadata(path, map_location="cpu", mmap=False):

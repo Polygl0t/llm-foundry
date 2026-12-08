@@ -39,8 +39,8 @@ import sys
 
 import numpy as np
 
-# The dataset contract and helpers live in `data_loading.py`, next to this script and
-# alongside the code that reads a prebuilt dataset back at training time.
+# The dataset contract lives in `shared/prebuilt.py`; `data_loading.py` re-exports it next to
+# the code that reads a prebuilt dataset back at training time.
 from data_loading import (
     DEFAULT_MAX_NUM_PROC,
     SUPPORTED_FORMATS,
@@ -50,7 +50,7 @@ from data_loading import (
     effective_num_proc,
     load_raw_dataset,
     save_dataset_to_disk,
-    write_metadata,
+    save_metadata,
 )
 
 
@@ -175,7 +175,7 @@ def build_prebuilt_dataset(
         "seed": seed,
     }
 
-    write_metadata(output_dir, **result)
+    save_metadata(output_dir, **result)
 
     return result
 

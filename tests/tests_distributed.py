@@ -29,6 +29,7 @@ import shutil
 import sys
 import tempfile
 
+import pytest
 import torch
 import yaml
 
@@ -1710,11 +1711,51 @@ from utils import (  # noqa: E402
     checkpoint_already_validated,
     cleanup_log_file,
     compute_training_schedule,
+    configure_runtime,
     create_emissions_tracker,
     initialize_wandb,
     load_checkpoint_state,
+    parse_cli,
     setup_triton_cache,
 )
+
+
+def test_parse_cli_reads_the_trainer_flags(monkeypatch, capsys):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["train", "--specs", "s.yaml", "--slurm-job-id", "42", "--hardware", "h100"],
+    )
+    cli = parse_cli("My description")
+    assert (cli.specs, cli.slurm_job_id, cli.hardware) == ("s.yaml", "42", "h100")
+
+    # Every flag is required, and the caller's description is used for --help.
+    monkeypatch.setattr(sys, "argv", ["train", "--specs", "s.yaml"])
+    with pytest.raises(SystemExit):
+        parse_cli("My description")
+    monkeypatch.setattr(sys, "argv", ["train", "--help"])
+    with pytest.raises(SystemExit):
+        parse_cli("My description")
+    assert "My description" in capsys.readouterr().out
+
+
+def test_configure_runtime_quiets_loggers_and_sets_dynamo_limits():
+    import torch._dynamo as dynamo
+
+    saved = (dynamo.config.allow_unspec_int_on_nn_module, dynamo.config.recompile_limit)
+    names = ("huggingface_hub", "httpx", "liger_kernel")
+    saved_levels = {name: logging.getLogger(name).level for name in names}
+    try:
+        configure_runtime()
+        assert logging.getLogger("huggingface_hub").level == logging.ERROR
+        assert logging.getLogger("httpx").level == logging.WARNING
+        assert logging.getLogger("liger_kernel").level == logging.WARNING
+        assert dynamo.config.allow_unspec_int_on_nn_module is True
+        assert dynamo.config.recompile_limit == 32
+    finally:
+        dynamo.config.allow_unspec_int_on_nn_module, dynamo.config.recompile_limit = saved
+        for name, level in saved_levels.items():
+            logging.getLogger(name).setLevel(level)
 
 
 def test_setup_triton_cache_uses_explicit_dir_as_is(tmp_path, monkeypatch):
@@ -3583,10 +3624,12 @@ from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (  # noqa: E402
     load_balancing_loss_func as _reference_load_balancing_loss,
 )
 
+from shared import router_aux_loss as shared_aux_loss  # noqa: E402
+
 
 def _reference_aux_loss():
     """transformers' own `load_balancing_loss_func` (whatever was captured before patching)."""
-    return _model_setup_module._ORIGINAL_LOAD_BALANCING_LOSS or _reference_load_balancing_loss
+    return shared_aux_loss.get_reference_load_balancing_loss() or _reference_load_balancing_loss
 
 
 def _tiny_moe_config(**overrides):
@@ -3647,7 +3690,7 @@ def test_configure_router_aux_loss_dense_model_is_noop():
         num_attention_heads=4,
         num_key_value_heads=2,
     )
-    assert _model_setup_module._moe_configs(type("M", (), {"config": config})()) == []
+    assert shared_aux_loss.moe_configs(type("M", (), {"config": config})()) == []
     # dense models have no `output_router_logits`, so nothing to flip or install
     assert not hasattr(config, "output_router_logits")
 
@@ -3689,7 +3732,7 @@ def test_efficient_load_balancing_loss_matches_reference():
         expected_grads = torch.autograd.grad(expected, layers)
 
         mine_layers = tuple(layer.detach().clone().requires_grad_(True) for layer in layers)
-        actual = _model_setup_module._efficient_load_balancing_loss(mine_layers, 8, 2, mask)
+        actual = shared_aux_loss.efficient_load_balancing_loss(mine_layers, 8, 2, mask)
         actual_grads = torch.autograd.grad(actual, mine_layers)
 
         assert actual.requires_grad
@@ -3703,7 +3746,7 @@ def test_efficient_load_balancing_loss_matches_reference():
 
 def test_efficient_load_balancing_loss_edge_cases():
     """`None`/non-tuple input yields 0, and a nested-tensor-free signature is required."""
-    loss_fn = _model_setup_module._efficient_load_balancing_loss
+    loss_fn = shared_aux_loss.efficient_load_balancing_loss
     assert loss_fn(None) == 0
     assert loss_fn([torch.zeros(4, 8)]) == 0
     # a 1-tuple is still a tuple and is computed normally

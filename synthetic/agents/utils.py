@@ -51,7 +51,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from shared.dataset_loader import DatasetLoader  # noqa: E402
-from shared.io import append_jsonl  # noqa: E402
+from shared.io import append_jsonl, iter_jsonl  # noqa: E402
 from shared.triton_cache import TRITON_CACHE_CLEANUP_AGE as TRITON_CACHE_CLEANUP_AGE  # noqa: E402
 from shared.triton_cache import setup_triton_cache as setup_triton_cache  # noqa: E402
 
@@ -1017,23 +1017,11 @@ def load_metadata_entries(output_dir: Path) -> dict[str, dict[str, Any]]:
     Returns:
         Mapping of trace ID to its most recent metadata entry (may be empty).
     """
-    metadata_path = output_dir / "metadata.jsonl"
-    if not metadata_path.exists():
-        return {}
-
     entries: dict[str, dict[str, Any]] = {}
-    with open(metadata_path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entry = json.loads(line)
-                trace_id = entry.get("trace_id")
-                if trace_id:
-                    entries[str(trace_id)] = entry
-            except json.JSONDecodeError:
-                pass
+    for entry in iter_jsonl(output_dir / "metadata.jsonl"):
+        trace_id = entry.get("trace_id")
+        if trace_id:
+            entries[str(trace_id)] = entry
     return entries
 
 

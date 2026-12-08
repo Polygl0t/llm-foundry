@@ -40,6 +40,7 @@ from utils import (  # noqa: E402
     detect_failure_reason,
     get_nvidia_smi_vram,
     get_starting_row,
+    iter_jsonl,
     revise_response,
     run_cai_rollouts,
     run_rollouts,
@@ -141,6 +142,16 @@ def test_get_starting_row_resumes_from_valid_rows_and_ignores_bad_lines():
         empty_path = os.path.join(tmpdir, "empty.jsonl")
         open(empty_path, "w", encoding="utf-8").close()
         assert get_starting_row(empty_path, row_start=None) == 0
+
+
+def test_iter_jsonl_skips_blank_malformed_and_non_object_lines():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        assert list(iter_jsonl(os.path.join(tmpdir, "missing.jsonl"))) == []
+
+        path = os.path.join(tmpdir, "mixed.jsonl")
+        Path(path).write_text('{"a": 1}\n\n{bad\n[1, 2]\n3\n{"b": 2}\n', encoding="utf-8")
+        assert list(iter_jsonl(path)) == [{"a": 1}, {"b": 2}]
+        assert get_starting_row(path, row_start=None) == 0
 
 
 def test_save_samples_appends_jsonl_with_chunk_and_metadata():

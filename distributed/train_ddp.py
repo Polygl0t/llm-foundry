@@ -24,7 +24,6 @@ How to Use:
     See the `train_ddp.sh` script for an example SLURM job submission.
 """
 
-import argparse
 import os
 
 import torch
@@ -40,31 +39,18 @@ from utils import (
     StructuredTrainingLogger,
     cleanup_log_file,
     compute_training_schedule,
+    configure_runtime,
     create_emissions_tracker,
     initialize_wandb,
     load_checkpoint_state,
+    parse_cli,
     setup_triton_cache,
 )
 
 
 def main(specs, slurm_job_id, hardware):
-    # Silence noisy third-party loggers.
-    # huggingface_hub emits warnings on every HTTP request; bump to ERROR.
-    # httpx logs every single HTTP request at INFO; bump to WARNING.
-    # liger_kernel logs monkey-patch details at INFO; bump to WARNING.
-    import logging as _logging
-
-    _logging.getLogger("huggingface_hub").setLevel(_logging.ERROR)
-    _logging.getLogger("httpx").setLevel(_logging.WARNING)
-    _logging.getLogger("liger_kernel").setLevel(_logging.WARNING)
-
-    # Configure torch.compile dynamo settings BEFORE any model creation.
-    # Prevents recompile limit warnings when transformer layers differ only
-    # by layer_idx (an integer attribute that torch.compile treats as static).
-    import torch._dynamo as _dynamo
-
-    _dynamo.config.allow_unspec_int_on_nn_module = True
-    _dynamo.config.recompile_limit = 32
+    # Must run BEFORE any model creation.
+    configure_runtime()
 
     # Load the training arguments from the specifications.yaml file.
     args = TrainingArguments.from_yaml(specs)
@@ -453,29 +439,5 @@ def main(specs, slurm_job_id, hardware):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(
-        description=__doc__,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-
-    parser.add_argument(
-        "--specs",
-        type=str,
-        required=True,
-        help="The path to the specifications file.",
-    )
-    parser.add_argument(
-        "--slurm-job-id",
-        type=str,
-        required=True,
-        help="The SLURM job id.",
-    )
-    parser.add_argument(
-        "--hardware",
-        type=str,
-        required=True,
-        help="The hardware used for training.",
-    )
-    args = parser.parse_args()
-
+    args = parse_cli(__doc__)
     main(args.specs, args.slurm_job_id, args.hardware)

@@ -11,8 +11,10 @@ This folder contains utility modules shared across the major pipeline folders.
 | [`save_dataset.py`](save_dataset.py)     | `save_dataset`  | Saves a dataset to disk, splitting into token-counted chunks.     |
 | [`files.py`](files.py) | `list_matching_files`, `infer_file_features` | Glob file listing and feature inference from parquet/jsonl shards. |
 | [`metadata.py`](metadata.py) | `read_metadata`, `write_metadata`, `save_metadata`, `initialize_or_load_metadata` | Helpers for reading and writing `.metadata` files (`save_metadata(dir, **kv)` writes `<dir>/.metadata` and returns its path). |
-| [`io.py`](io.py) | `append_jsonl` | Appends one JSON record as a line to a JSONL file. |
+| [`io.py`](io.py) | `append_jsonl`, `iter_jsonl` | Appends one JSON record as a line to a JSONL file; iterates the valid JSON objects of a JSONL file (missing file, blank and malformed lines are skipped), used to resume runs. |
 | [`triton_cache.py`](triton_cache.py) | `setup_triton_cache` | Per-rank Triton cache directory (uses `TRITON_CACHE_DIR` as-is if set, otherwise job-scoped) with stale-file cleanup. |
+| [`prebuilt.py`](prebuilt.py) | `is_prebuilt_dataset`, `resolve_prebuilt_dataset`, `load_dataset_from_disk`, `save_dataset_to_disk` | On-disk contract (`<root>/train` + `<root>/validation` from `Dataset.save_to_disk`) used by both the alignment and distributed prebuilt-dataset builders and trainers. |
+| [`router_aux_loss.py`](router_aux_loss.py) | `efficient_load_balancing_loss`, `EfficientLoadBalancingLoss`, `moe_configs`, `AUX_LOSS_ROW_CHUNK` | Memory-efficient MoE load-balancing loss. |
 
 ## Usage
 

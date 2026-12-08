@@ -18,9 +18,11 @@ the builder needs the same contract:
     - limit_num_proc / effective_num_proc:            bound the `datasets` worker count.
     - discover_dataset_files:                         glob dataset shards from paths.
     - load_raw_dataset:                               build a `Dataset` from raw shards.
-    - save_dataset_to_disk / write_metadata:          materialise one (builder side only).
+    - save_dataset_to_disk / save_metadata:           materialise one (builder side only).
     - load_dataset_from_disk:                         read a materialised `Dataset` back.
     - is_prebuilt_dataset / resolve_prebuilt_dataset: validate a prebuilt dataset path.
+
+(The prebuilt-dataset helpers live in `shared/prebuilt.py` and are re-exported here.)
 
 On-disk layout of a prebuilt dataset:
 
@@ -32,8 +34,9 @@ On-disk layout of a prebuilt dataset:
 
 import glob
 import os
-import shutil
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 import datasets
 import numpy as np
@@ -41,6 +44,19 @@ import torch
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 from transformers import default_data_collator
+
+_REPO_ROOT = Path(__file__).resolve()
+while not (_REPO_ROOT / "pyproject.toml").exists() and _REPO_ROOT.parent != _REPO_ROOT:
+    _REPO_ROOT = _REPO_ROOT.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from shared.metadata import save_metadata as save_metadata  # noqa: E402
+from shared.prebuilt import PREBUILT_TRAIN_SUBDIR, PREBUILT_VAL_SUBDIR  # noqa: E402
+from shared.prebuilt import is_prebuilt_dataset as is_prebuilt_dataset  # noqa: E402
+from shared.prebuilt import load_dataset_from_disk as load_dataset_from_disk  # noqa: E402
+from shared.prebuilt import resolve_prebuilt_dataset as resolve_prebuilt_dataset  # noqa: E402
+from shared.prebuilt import save_dataset_to_disk as save_dataset_to_disk  # noqa: E402
 
 # Map user-facing format names to HuggingFace `datasets` format names.
 _FORMAT_MAP = {
@@ -51,12 +67,8 @@ _FORMAT_MAP = {
 SUPPORTED_FORMATS = frozenset(_FORMAT_MAP)
 
 # Layout written by `prebuilt_dataset.py` and read by `resolve_prebuilt_dataset`.
-TRAIN_SUBDIR = "train"
-VAL_SUBDIR = "validation"
-
-# Files `Dataset.save_to_disk()` leaves behind, used by `is_prebuilt_dataset` for a
-# cheap check before attempting to load.
-_REQUIRED_FILES = ("dataset_info.json", "state.json")
+TRAIN_SUBDIR = PREBUILT_TRAIN_SUBDIR
+VAL_SUBDIR = PREBUILT_VAL_SUBDIR
 
 # Conservative default worker count
 DEFAULT_MAX_NUM_PROC = 16
@@ -272,137 +284,6 @@ def load_raw_dataset(
         num_proc=num_proc,
         cache_dir=cache_dir,
     )
-
-
-def write_metadata(output_dir, **kwargs):
-    """Write `key: value` lines to `<output_dir>/.metadata`."""
-    os.makedirs(output_dir, exist_ok=True)
-    path = os.path.join(output_dir, ".metadata")
-    with open(path, "w") as f:
-        for key, value in kwargs.items():
-            f.write(f"{key}: {value}\n")
-    return path
-
-
-def save_dataset_to_disk(dataset, output_dir, *, metadata=None, overwrite=False):
-    """Materialise a dataset into `output_dir` via `Dataset.save_to_disk`.
-
-    Only used by the builder (`prebuilt_dataset.py`); the trainer reads the result
-    back with `load_dataset_from_disk`.
-
-    Args:
-        dataset: HuggingFace `Dataset` (or `DatasetDict`) to materialise.
-        output_dir: Destination directory.
-        metadata: Optional flat mapping of key/value pairs written to
-            `<output_dir>/.metadata` for provenance.
-        overwrite: Remove an existing `output_dir` first. Without this, an existing
-            directory is an error rather than being silently replaced.
-
-    Returns:
-        The absolute path that was written.
-
-    Raises:
-        FileExistsError: If `output_dir` exists and `overwrite` is False.
-    """
-    output_dir = os.path.abspath(os.fspath(output_dir))
-
-    if os.path.exists(output_dir):
-        if not overwrite:
-            raise FileExistsError(
-                f"'{output_dir}' already exists. Pass overwrite=True to replace it."
-            )
-        shutil.rmtree(output_dir)
-
-    dataset.save_to_disk(output_dir)
-
-    if metadata:
-        write_metadata(output_dir, **metadata)
-
-    return output_dir
-
-
-def load_dataset_from_disk(path, *, validate_column=None):
-    """Read a dataset materialised with `save_dataset_to_disk`.
-
-    Args:
-        path: Directory holding the output of `Dataset.save_to_disk()`.
-        validate_column: Optional column that must be present (e.g. `input_ids`).
-
-    Returns:
-        The loaded `datasets.Dataset`.
-
-    Raises:
-        FileNotFoundError: If `path` is not an existing directory.
-        ValueError: If `path` holds multiple splits (the trainer expects one split per
-            path) or is missing `validate_column`.
-    """
-    path = os.path.abspath(os.fspath(path))
-    if not os.path.isdir(path):
-        raise FileNotFoundError(f"Prebuilt dataset directory not found: '{path}'")
-
-    dataset = datasets.load_from_disk(path)
-
-    if isinstance(dataset, datasets.DatasetDict):
-        raise ValueError(
-            f"'{path}' contains multiple splits ({list(dataset)}); expected a single "
-            "dataset. Point at a split directory instead (e.g. '<root>/train')."
-        )
-
-    if validate_column is not None and validate_column not in dataset.column_names:
-        raise ValueError(
-            f"'{path}' is missing the required column '{validate_column}'. "
-            f"Found: {dataset.column_names}."
-        )
-
-    return dataset
-
-
-def is_prebuilt_dataset(path):
-    """Whether `path` looks like a dataset materialised with `Dataset.save_to_disk`."""
-    if not path:
-        return False
-
-    path = os.path.abspath(os.fspath(path))
-    if not os.path.isdir(path):
-        return False
-
-    return all(os.path.isfile(os.path.join(path, name)) for name in _REQUIRED_FILES)
-
-
-def resolve_prebuilt_dataset(root, *, train_subdir=TRAIN_SUBDIR, val_subdir=VAL_SUBDIR):
-    """Return the `(train, validation)` directories inside `root`.
-
-    Args:
-        root: The `prebuilt_dataset_dir` spec, typically `<packed>/prebuilt`. `None` (or
-            an empty string) means "no prebuilt dataset": the caller then builds from
-            the raw shards instead.
-        train_subdir: Name of the training subdirectory.
-        val_subdir: Name of the validation subdirectory.
-
-    Returns:
-        `(train_path, val_path)`, or `None` when `root` is not set.
-
-    Raises:
-        ValueError: If `root` is set but does not hold a materialised dataset pair.
-            Failing loudly keeps a typo from silently triggering an expensive rebuild
-            from raw shards.
-    """
-    if not root:
-        return None
-
-    root = os.path.abspath(os.fspath(root))
-    train_path = os.path.join(root, train_subdir)
-    val_path = os.path.join(root, val_subdir)
-
-    if not is_prebuilt_dataset(train_path) or not is_prebuilt_dataset(val_path):
-        raise ValueError(
-            f"`prebuilt_dataset_dir` is set to '{root}', but it does not hold a prebuilt "
-            f"dataset. Expected both '{train_path}' and '{val_path}' to exist. Build it "
-            "with distributed/prebuilt_dataset.py, or unset `prebuilt_dataset_dir` to "
-            "build from the raw shards."
-        )
-
-    return train_path, val_path
 
 
 class RandomTokenDataset(torch.utils.data.Dataset):

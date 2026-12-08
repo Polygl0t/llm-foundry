@@ -38,14 +38,16 @@ import trl
 from datasets import DatasetDict
 from gym.verifier import Verifier
 from utils import (
+    add_common_trainer_args,
     get_logger,
     has_column,
+    load_and_shuffle_dataset,
     load_tokenizer,
-    load_training_dataset,
     resolve_checkpoint_path,
+    resolve_warmup,
     run_training,
     setup_distributed_state,
-    split_dataset,
+    split_dataset_from_args,
 )
 
 GRPO_LOSS_TYPES = ("grpo", "bnpo", "dr_grpo", "dapo", "sapo")
@@ -173,29 +175,10 @@ def main(args):
     # Initialize the partial state for distributed training
     state, master_process = setup_distributed_state(logger)
 
-    dataset = load_training_dataset(
-        args.train_dataset_dir,
-        args.dataset_type,
-        args.num_proc,
-        args.cache_dir,
-        state,
-        prebuilt_dataset_dir=args.prebuilt_dataset_dir,
-        logger=logger,
-    )
+    dataset = load_and_shuffle_dataset(args, state, logger)
     validate_dataset_columns(dataset)
 
-    if args.shuffle_dataset:
-        dataset = dataset.shuffle(seed=args.seed)
-
-    dataset = split_dataset(
-        dataset,
-        args.test_size,
-        args.seed,
-        args.checkpoint_dir,
-        args.save_test_set,
-        master_process,
-        state,
-    )
+    dataset = split_dataset_from_args(dataset, args, master_process, state)
 
     if isinstance(dataset, DatasetDict):
         train_dataset, eval_dataset = dataset["train"], dataset.get("test")
@@ -215,21 +198,7 @@ def main(args):
 
     model_dtype = torch.bfloat16 if args.bf16 else torch.float32
 
-    # transformers >= 5.x replaced `TrainingArguments.warmup_ratio` with
-    # `warmup_steps`.
-    if args.warmup_ratio is not None:
-        if args.warmup_steps:
-            raise SystemExit(
-                "--warmup_ratio and --warmup_steps are mutually exclusive. "
-                "--warmup_ratio is deprecated; pass --warmup_steps instead."
-            )
-        args.warmup_steps = args.warmup_ratio
-        if master_process:
-            logger.warning(
-                f"--warmup_ratio={args.warmup_ratio} is deprecated (transformers >= 5.x "
-                f"removed it). Forwarding as --warmup_steps={args.warmup_ratio}: a float "
-                f"in [0, 1) means the same ratio of total steps."
-            )
+    resolve_warmup(args, master_process, logger)
 
     # Without vLLM, GRPO generates with `model.generate()`. Refuse
     # --use_vllm up front rather than letting TRL fail after the model is loaded.
@@ -360,67 +329,8 @@ if __name__ == "__main__":
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
 
-    parser.add_argument(
-        "--dataset_type",
-        choices=["jsonl", "parquet"],
-        default="parquet",
-        help="Type of the dataset files. Can be either 'jsonl' or 'parquet'.",
-    )
-    parser.add_argument(
-        "--train_dataset_dir",
-        type=str,
-        nargs="+",
-        default=None,
-        help=(
-            "Path(s) to the training dataset directory or file. Required unless "
-            "--prebuilt_dataset_dir is set."
-        ),
-    )
-    parser.add_argument(
-        "--prebuilt_dataset_dir",
-        type=str,
-        default=None,
-        help=(
-            "Path to a dataset already materialised on disk with Dataset.save_to_disk, laid "
-            "out as <root>/train and <root>/validation. The Arrow files are memory-mapped, so "
-            "no `datasets` build runs on the compute nodes and no per-rank worker pool is "
-            "forked. When set, --train_dataset_dir is ignored and --test_size must not be "
-            "used: the prebuilt dataset already defines both splits."
-        ),
-    )
-    parser.add_argument(
-        "--shuffle_dataset",
-        action="store_true",
-        help="If set, shuffle the dataset before training.",
-    )
-    parser.add_argument("--cache_dir", type=str, default=None)
-    parser.add_argument("--num_proc", type=int, default=16)
-    parser.add_argument("--test_size", type=int, default=None)
-    parser.add_argument(
-        "--save_test_set",
-        action="store_true",
-        help="If set, the test set will be saved to a file in the checkpoint directory.",
-    )
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--model_name_or_path", type=str, required=True)
-    parser.add_argument(
-        "--chat_template_path",
-        type=str,
-        default=None,
-        help="Path to the chat template file to use for training.",
-    )
-    parser.add_argument("--checkpoint_dir", type=str, required=True)
-    parser.add_argument(
-        "--resume_from_checkpoint",
-        type=str,
-        default=None,
-        help="Path to a checkpoint to resume training from.",
-    )
-    parser.add_argument(
-        "--ddp_find_unused_parameters",
-        action="store_true",
-        help="Set the `find_unused_parameters` flag in DDP.",
-    )
+    add_common_trainer_args(parser)
+
     parser.add_argument(
         "--max_prompt_length",
         type=int,
@@ -478,65 +388,6 @@ if __name__ == "__main__":
     parser.add_argument("--top_k", type=int, default=0)
     parser.add_argument("--min_p", type=float, default=None)
     parser.add_argument("--repetition_penalty", type=float, default=1.0)
-    parser.add_argument("--eval_steps", type=int, default=1000)
-    parser.add_argument("--save_steps", type=int, default=1000)
-    parser.add_argument("--logging_steps", type=int, default=1)
-    parser.add_argument("--learning_rate", type=float, default=1e-6)
-    parser.add_argument("--weight_decay", type=float, default=0.0)
-    parser.add_argument("--adam_beta1", type=float, default=0.9)
-    parser.add_argument("--adam_beta2", type=float, default=0.95)
-    parser.add_argument("--adam_epsilon", type=float, default=1e-8)
-    parser.add_argument("--max_grad_norm", type=float, default=1.0)
-    parser.add_argument(
-        "--lr_scheduler_type",
-        type=str,
-        default="linear",
-        help="Type of learning rate scheduler to use.",
-    )
-    parser.add_argument(
-        "--warmup_steps",
-        type=float,
-        default=0.0,
-        help=(
-            "Warmup length: an int >= 1 is an exact number of steps, a float in [0, 1) is a "
-            "RATIO of total steps. Replaces the removed --warmup_ratio."
-        ),
-    )
-    parser.add_argument(
-        "--warmup_ratio",
-        type=float,
-        default=None,
-        help=(
-            "DEPRECATED: transformers >= 5.x removed `warmup_ratio` from TrainingArguments. "
-            "Kept so existing job scripts still parse; the value is forwarded to "
-            "--warmup_steps unchanged, which means the same ratio."
-        ),
-    )
-    parser.add_argument("--num_train_epochs", type=int, default=1)
-    parser.add_argument(
-        "--max_steps",
-        type=int,
-        default=None,
-        help="Total number of training steps to perform. If set, overrides num_train_epochs.",
-    )
-    parser.add_argument("--bf16", action="store_true", help="Use bfloat16 precision for training.")
-    parser.add_argument(
-        "--tf32", action="store_true", help="Use TensorFloat-32 precision for training."
-    )
-    parser.add_argument(
-        "--gradient_checkpointing",
-        action="store_true",
-        help="Use gradient checkpointing to save memory.",
-    )
-    parser.add_argument(
-        "--attn_implementation",
-        type=str,
-        default="eager",
-        help="Attention implementation to use. Options: 'eager', 'sdpa', 'flash_attention_2', 'flash_attention_3', and 'flash_attention_4'.",
-    )
-    parser.add_argument("--per_device_train_batch_size", type=int, default=4)
-    parser.add_argument("--per_device_eval_batch_size", type=int, default=4)
-    parser.add_argument("--gradient_accumulation_steps", type=int, default=1)
     parser.add_argument("--use_vllm", action="store_true", help="Use vLLM for GRPO rollouts.")
     parser.add_argument(
         "--vllm_mode",
@@ -579,16 +430,6 @@ if __name__ == "__main__":
         ),
     )
     parser.add_argument("--vllm_importance_sampling_mode", type=str, default="sequence_mask")
-    parser.add_argument("--hub_token", type=str, default=None)
-    parser.add_argument("--hub_model_id", type=str, default=None)
-    parser.add_argument(
-        "--report_to",
-        type=str,
-        nargs="+",
-        default="none",
-        help="The list of integrations to report logs to.",
-    )
-    parser.add_argument("--wandb_project", type=str, default="Polyglot")
     parser.add_argument(
         "--use_liger_kernel",
         action="store_true",

@@ -25,6 +25,7 @@ Requirements:
 #######################################
 # 1. Imports & Setup
 #######################################
+import argparse
 import os
 import sys
 import tempfile
@@ -97,13 +98,17 @@ sys.modules.setdefault("datasets", FakeDatasetsModule)
 sys.modules.setdefault("transformers", FakeTransformersModule)
 
 from utils import (  # noqa: E402
+    add_common_trainer_args,
     get_logger,
+    load_and_shuffle_dataset,
     load_tokenizer,
     load_training_dataset,
     resolve_checkpoint_path,
+    resolve_warmup,
     run_training,
     setup_distributed_state,
     split_dataset,
+    split_dataset_from_args,
 )
 
 # %%
@@ -389,3 +394,121 @@ def test_19_runtraining_saves_last_model_on_failure_and_reraises():
 
         assert trainer.train_calls == [None]
         assert trainer.save_model_calls == [os.path.join(tmpdir, "last")]
+
+
+# %%
+#######################################
+# Section 5 - Shared Trainer Front Matter
+#######################################
+
+
+def _common_parser():
+    parser = argparse.ArgumentParser()
+    add_common_trainer_args(parser)
+    return parser
+
+
+def test_20_commontrainerargs_parse_with_the_two_required_flags():
+    args = _common_parser().parse_args(
+        ["--model_name_or_path", "m", "--checkpoint_dir", "c", "--train_dataset_dir", "a", "b"]
+    )
+    assert args.train_dataset_dir == ["a", "b"]
+    assert args.dataset_type == "parquet"
+    assert args.warmup_ratio is None and args.warmup_steps == 0.0
+    assert args.report_to == "none"
+    assert args.shuffle_dataset is False
+
+    for missing in (["--model_name_or_path", "m"], ["--checkpoint_dir", "c"]):
+        try:
+            _common_parser().parse_args(missing)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError(f"{missing} must not parse without the other required flag")
+
+
+class FakeLogger:
+    def __init__(self):
+        self.warnings = []
+
+    def info(self, message):
+        pass
+
+    def warning(self, message):
+        self.warnings.append(message)
+
+
+def test_21_resolvewarmup_forwards_the_deprecated_ratio():
+    logger = FakeLogger()
+
+    untouched = argparse.Namespace(warmup_ratio=None, warmup_steps=5.0)
+    resolve_warmup(untouched, True, logger)
+    assert untouched.warmup_steps == 5.0 and logger.warnings == []
+
+    forwarded = argparse.Namespace(warmup_ratio=0.1, warmup_steps=0.0)
+    resolve_warmup(forwarded, True, logger)
+    assert forwarded.warmup_steps == 0.1
+    assert len(logger.warnings) == 1
+
+    # Only the master process warns.
+    resolve_warmup(argparse.Namespace(warmup_ratio=0.1, warmup_steps=0.0), False, logger)
+    assert len(logger.warnings) == 1
+
+    try:
+        resolve_warmup(argparse.Namespace(warmup_ratio=0.1, warmup_steps=10.0), True, logger)
+    except SystemExit as exc:
+        assert "mutually exclusive" in str(exc)
+    else:
+        raise AssertionError("--warmup_ratio together with --warmup_steps must exit")
+
+
+class FakeShuffleable:
+    def __init__(self):
+        self.shuffle_calls = []
+
+    def shuffle(self, seed):
+        self.shuffle_calls.append(seed)
+        return self
+
+
+def test_22_loadandshuffledataset_follows_the_common_flags():
+    dataset = FakeShuffleable()
+    FakeDatasetsModule.return_value = dataset
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        shard = os.path.join(tmpdir, "a.parquet")
+        open(shard, "w").close()
+        argv = ["--model_name_or_path", "m", "--checkpoint_dir", "c", "--train_dataset_dir", shard]
+
+        args = _common_parser().parse_args(argv + ["--seed", "7", "--shuffle_dataset"])
+        assert load_and_shuffle_dataset(args, FakeState(), FakeLogger()) is dataset
+        assert dataset.shuffle_calls == [7]
+        assert FakeDatasetsModule.last_load_dataset_kwargs["kwargs"]["data_files"] == [shard]
+
+        args = _common_parser().parse_args(argv)
+        load_and_shuffle_dataset(args, FakeState(), FakeLogger())
+        assert dataset.shuffle_calls == [7]
+
+
+def test_23_splitdatasetfromargs_uses_the_common_flags():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        args = _common_parser().parse_args(
+            [
+                "--model_name_or_path",
+                "m",
+                "--checkpoint_dir",
+                tmpdir,
+                "--test_size",
+                "2",
+                "--seed",
+                "123",
+                "--save_test_set",
+            ]
+        )
+        dataset = FakeSplittableDataset()
+        state = FakeState()
+        result = split_dataset_from_args(dataset, args, True, state)
+
+        assert result["train"] == "train-split"
+        assert dataset.train_test_split_calls == [(2, 123)]
+        assert os.path.exists(os.path.join(tmpdir, "test_set.jsonl"))

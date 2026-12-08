@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
 import sys
@@ -25,7 +24,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from shared.dataset_loader import DatasetLoader as DatasetLoader  # noqa: E402
-from shared.io import append_jsonl  # noqa: E402
+from shared.io import append_jsonl, iter_jsonl  # noqa: E402
 from shared.logging import get_logger as get_logger  # noqa: E402
 from shared.triton_cache import TRITON_CACHE_CLEANUP_AGE as TRITON_CACHE_CLEANUP_AGE  # noqa: E402
 from shared.triton_cache import setup_triton_cache as setup_triton_cache  # noqa: E402
@@ -159,16 +158,12 @@ def get_starting_row(file_path: str, row_start: int | None) -> int:
     if row_start is not None:
         return row_start
 
-    if not os.path.exists(file_path):
-        return 0
-
     max_row = -1
-    with open(file_path) as f:
-        for line in f:
-            try:
-                max_row = max(max_row, int(json.loads(line)["row"]))
-            except (json.JSONDecodeError, KeyError, ValueError):
-                continue
+    for record in iter_jsonl(file_path):
+        try:
+            max_row = max(max_row, int(record["row"]))
+        except (KeyError, ValueError, TypeError):
+            continue
 
     return max_row + 1
 

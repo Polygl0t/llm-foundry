@@ -5,7 +5,6 @@ Shared utilities for alignment training scripts.
 import glob
 import logging
 import os
-import shutil
 import sys
 from pathlib import Path
 
@@ -27,6 +26,11 @@ from router_aux_loss import (  # noqa: E402
 
 from shared.logging import get_logger as get_logger  # noqa: E402
 from shared.metadata import save_metadata as save_metadata  # noqa: E402
+from shared.prebuilt import PREBUILT_TRAIN_SUBDIR as PREBUILT_TRAIN_SUBDIR  # noqa: E402
+from shared.prebuilt import PREBUILT_VAL_SUBDIR as PREBUILT_VAL_SUBDIR  # noqa: E402
+from shared.prebuilt import is_prebuilt_dataset as is_prebuilt_dataset  # noqa: E402
+from shared.prebuilt import load_dataset_from_disk, resolve_prebuilt_dataset  # noqa: E402
+from shared.prebuilt import save_dataset_to_disk as save_dataset_to_disk  # noqa: E402
 
 
 def setup_distributed_state(logger: logging.Logger):
@@ -359,143 +363,8 @@ def is_hf_checkpoint(path) -> bool:
 #############################################
 # A prebuilt dataset is the `<root>/train` + `<root>/validation` pair produced by
 # materialising a `datasets.Dataset` with `Dataset.save_to_disk`, so training jobs
-# memory-map Arrow instead of rebuilding from raw shards on every rank.
-#
-# This is deliberately a SELF-CONTAINED copy of that contract rather than an import
-# from `distributed/data_loading.py`: the alignment and pretraining pipelines are
-# kept independent on purpose, so the alignment scripts do not pick up an import
-# edge onto the pretraining package. The two layouts are the same, so a directory
-# built for either side can be read by the other -- but if one side ever changes
-# the layout, the other must be updated by hand.
-
-PREBUILT_TRAIN_SUBDIR = "train"
-PREBUILT_VAL_SUBDIR = "validation"
-
-# Files `Dataset.save_to_disk()` leaves behind, enough for a cheap "is this a
-# prebuilt dataset?" check before attempting to load.
-_PREBUILT_REQUIRED_FILES = ("dataset_info.json", "state.json")
-
-
-def is_prebuilt_dataset(path):
-    """Whether `path` looks like a dataset materialised with `Dataset.save_to_disk`."""
-    if not path:
-        return False
-
-    path = os.path.abspath(os.fspath(path))
-    if not os.path.isdir(path):
-        return False
-
-    return all(os.path.isfile(os.path.join(path, name)) for name in _PREBUILT_REQUIRED_FILES)
-
-
-def resolve_prebuilt_dataset(
-    root, *, train_subdir=PREBUILT_TRAIN_SUBDIR, val_subdir=PREBUILT_VAL_SUBDIR
-):
-    """Return the `(train, validation)` directories inside `root`.
-
-    Args:
-        root: The prebuilt root. `None` (or an empty string) means "no prebuilt
-            dataset": the caller then builds from the raw shards instead.
-        train_subdir: Name of the training subdirectory.
-        val_subdir: Name of the validation subdirectory.
-
-    Returns:
-        `(train_path, val_path)`, or None when `root` is not set.
-
-    Raises:
-        ValueError: If `root` is set but does not hold a materialised dataset pair.
-            Failing loudly keeps a typo from silently triggering an expensive
-            rebuild from the raw shards.
-    """
-    if not root:
-        return None
-
-    root = os.path.abspath(os.fspath(root))
-    train_path = os.path.join(root, train_subdir)
-    val_path = os.path.join(root, val_subdir)
-
-    if not is_prebuilt_dataset(train_path) or not is_prebuilt_dataset(val_path):
-        raise ValueError(
-            f"`prebuilt_dataset_dir` is set to '{root}', but it does not hold a prebuilt "
-            f"dataset. Expected both '{train_path}' and '{val_path}' to exist. Build it "
-            "with a prebuilt-dataset builder, or unset `prebuilt_dataset_dir` to build "
-            "from the raw shards."
-        )
-
-    return train_path, val_path
-
-
-def load_dataset_from_disk(path, *, validate_column=None):
-    """Read a dataset materialised with `Dataset.save_to_disk`.
-
-    Args:
-        path: Directory holding the output of `Dataset.save_to_disk()`.
-        validate_column: Optional column that must be present (e.g. `input_ids`).
-
-    Returns:
-        The loaded `datasets.Dataset`.
-
-    Raises:
-        FileNotFoundError: If `path` is not an existing directory.
-        ValueError: If `path` holds multiple splits (one split per path is expected)
-            or is missing `validate_column`.
-    """
-    path = os.path.abspath(os.fspath(path))
-    if not os.path.isdir(path):
-        raise FileNotFoundError(f"Prebuilt dataset directory not found: '{path}'")
-
-    dataset = datasets.load_from_disk(path)
-
-    if isinstance(dataset, datasets.DatasetDict):
-        raise ValueError(
-            f"'{path}' contains multiple splits ({list(dataset)}); expected a single "
-            "dataset. Point at a split directory instead (e.g. '<root>/train')."
-        )
-
-    if validate_column is not None and validate_column not in dataset.column_names:
-        raise ValueError(
-            f"'{path}' is missing the required column '{validate_column}'. "
-            f"Found: {dataset.column_names}."
-        )
-
-    return dataset
-
-
-def save_dataset_to_disk(dataset, output_dir, *, metadata=None, overwrite=False):
-    """Materialise a dataset into `output_dir` via `Dataset.save_to_disk`.
-
-    The writing half of the prebuilt contract, for the builder script that produces
-    the `<root>/train` + `<root>/validation` pair this module reads back.
-
-    Args:
-        dataset: HuggingFace `Dataset` (or `DatasetDict`) to materialise.
-        output_dir: Destination directory.
-        metadata: Optional flat mapping of key/value pairs written to
-            `<output_dir>/.metadata` for provenance.
-        overwrite: Remove an existing `output_dir` first. Without this, an existing
-            directory is an error rather than being silently replaced.
-
-    Returns:
-        The absolute path that was written.
-
-    Raises:
-        FileExistsError: If `output_dir` exists and `overwrite` is False.
-    """
-    output_dir = os.path.abspath(os.fspath(output_dir))
-
-    if os.path.exists(output_dir):
-        if not overwrite:
-            raise FileExistsError(
-                f"'{output_dir}' already exists. Pass overwrite=True to replace it."
-            )
-        shutil.rmtree(output_dir)
-
-    dataset.save_to_disk(output_dir)
-
-    if metadata:
-        save_metadata(output_dir, **metadata)
-
-    return output_dir
+# memory-map Arrow instead of rebuilding from raw shards on every rank. The on-disk
+# contract lives in `shared/prebuilt.py`, which the distributed pipeline also uses.
 
 
 def has_column(dataset, column):
@@ -515,10 +384,8 @@ def load_prebuilt_dataset(prebuilt_dataset_dir, logger=None):
 
     `prebuilt_dataset_dir` is the `<root>/train` + `<root>/validation` pair
     materialised with `Dataset.save_to_disk` -- the same layout the distributed
-    pretraining pipeline uses (see the note above the layout constants for why this
-    module implements it locally instead of importing it). Both splits are read
-    straight off disk
-    as memory-mapped Arrow, so no `datasets` build runs on the compute nodes and no
+    pretraining pipeline uses (see `shared/prebuilt.py`). Both splits are read
+    straight off disk as memory-mapped Arrow, so no `datasets` build runs on the compute nodes and no
     per-rank worker pool is forked at start-up.
 
     The on-disk `validation/` split is returned under the `"test"` key, so the
@@ -693,6 +560,218 @@ def split_dataset(dataset, test_size, seed, checkpoint_dir, save_test_set, maste
     state.wait_for_everyone()
 
     return dataset
+
+
+def load_and_shuffle_dataset(args, state, logger):
+    """`load_training_dataset` driven by the common trainer flags, then the optional shuffle."""
+    dataset = load_training_dataset(
+        args.train_dataset_dir,
+        args.dataset_type,
+        args.num_proc,
+        args.cache_dir,
+        state,
+        prebuilt_dataset_dir=args.prebuilt_dataset_dir,
+        logger=logger,
+    )
+
+    if args.shuffle_dataset:
+        dataset = dataset.shuffle(seed=args.seed)
+
+    return dataset
+
+
+def split_dataset_from_args(dataset, args, master_process, state):
+    """`split_dataset` driven by the common trainer flags."""
+    return split_dataset(
+        dataset,
+        args.test_size,
+        args.seed,
+        args.checkpoint_dir,
+        args.save_test_set,
+        master_process,
+        state,
+    )
+
+
+def resolve_warmup(args, master_process, logger):
+    """Fold the deprecated `--warmup_ratio` into `args.warmup_steps`."""
+    # transformers >= 5.x replaced `TrainingArguments.warmup_ratio` with `warmup_steps`.
+    if args.warmup_ratio is None:
+        return
+
+    if args.warmup_steps:
+        raise SystemExit(
+            "--warmup_ratio and --warmup_steps are mutually exclusive. "
+            "--warmup_ratio is deprecated; pass --warmup_steps instead."
+        )
+    args.warmup_steps = args.warmup_ratio
+    if master_process:
+        logger.warning(
+            f"--warmup_ratio={args.warmup_ratio} is deprecated (transformers >= 5.x "
+            f"removed it). Forwarding as --warmup_steps={args.warmup_ratio}: a float "
+            f"in [0, 1) means the same ratio of total steps."
+        )
+
+
+def add_common_trainer_args(parser):
+    """Register the flags shared by the SFT, DPO, GRPO and reward trainers."""
+    # Dataset
+    parser.add_argument(
+        "--dataset_type",
+        choices=["jsonl", "parquet"],
+        default="parquet",
+        help="Type of the dataset files. Can be either 'jsonl' or 'parquet'.",
+    )
+    parser.add_argument(
+        "--train_dataset_dir",
+        type=str,
+        nargs="+",
+        default=None,
+        help=(
+            "Path(s) to the training dataset directory or file. Can be a single "
+            "directory/file or a list of directories/files. Required unless "
+            "--prebuilt_dataset_dir is set."
+        ),
+    )
+    parser.add_argument(
+        "--prebuilt_dataset_dir",
+        type=str,
+        default=None,
+        help=(
+            "Path to a dataset already materialised on disk with Dataset.save_to_disk, laid "
+            "out as <root>/train and <root>/validation. The Arrow files are memory-mapped, so "
+            "no `datasets` build runs on the compute nodes and no per-rank worker pool is "
+            "forked. When set, --train_dataset_dir is ignored and --test_size must not be "
+            "used: the prebuilt dataset already defines both splits."
+        ),
+    )
+    parser.add_argument(
+        "--shuffle_dataset",
+        action="store_true",
+        help="If set, the dataset will be shuffled before training.",
+    )
+    parser.add_argument("--cache_dir", type=str, default=None)
+    parser.add_argument("--num_proc", type=int, default=16)
+    parser.add_argument("--test_size", type=int, default=None)
+    parser.add_argument(
+        "--save_test_set",
+        action="store_true",
+        help="If set, the test set will be saved to a file in the checkpoint directory.",
+    )
+    parser.add_argument("--seed", type=int, default=42)
+
+    # Model / checkpoints
+    parser.add_argument("--model_name_or_path", type=str, required=True)
+    parser.add_argument(
+        "--chat_template_path",
+        type=str,
+        default=None,
+        help="Path to the chat template file to use for training.",
+    )
+    parser.add_argument("--checkpoint_dir", type=str, required=True)
+    parser.add_argument(
+        "--resume_from_checkpoint",
+        type=str,
+        default=None,
+        help="Path to a checkpoint to resume training from.",
+    )
+    parser.add_argument(
+        "--ddp_find_unused_parameters",
+        action="store_true",
+        help="Set the `find_unused_parameters` flag in DDP. Useful when some model parameters are not used during the forward pass.",
+    )
+
+    # Training and optimizer
+    parser.add_argument("--eval_steps", type=int, default=1000)
+    parser.add_argument("--save_steps", type=int, default=1000)
+    parser.add_argument("--logging_steps", type=int, default=1)
+    parser.add_argument("--learning_rate", type=float, default=1e-5)
+    parser.add_argument("--weight_decay", type=float, default=0.0)
+    parser.add_argument("--adam_beta1", type=float, default=0.9)
+    parser.add_argument("--adam_beta2", type=float, default=0.95)
+    parser.add_argument("--adam_epsilon", type=float, default=1e-8)
+    parser.add_argument("--max_grad_norm", type=float, default=1.0)
+    parser.add_argument(
+        "--lr_scheduler_type",
+        type=str,
+        default="linear",
+        help="Type of learning rate scheduler to use. Options: 'linear', 'cosine', and all the other types listed here: https://huggingface.co/docs/transformers/main/en/main_classes/optimizer_schedules#transformers.SchedulerType",
+    )
+    parser.add_argument(
+        "--warmup_steps",
+        type=float,
+        default=0.0,
+        help=(
+            "Warmup length: an int >= 1 is an exact number of steps, a float in [0, 1) is a "
+            "RATIO of total steps. Replaces the removed --warmup_ratio."
+        ),
+    )
+    parser.add_argument(
+        "--warmup_ratio",
+        type=float,
+        default=None,
+        help=(
+            "DEPRECATED: transformers >= 5.x removed `warmup_ratio` from TrainingArguments. "
+            "Kept so existing job scripts still parse; the value is forwarded to "
+            "--warmup_steps unchanged, which means the same ratio."
+        ),
+    )
+    parser.add_argument("--num_train_epochs", type=int, default=1)
+    parser.add_argument(
+        "--max_steps",
+        type=int,
+        default=None,
+        help="Total number of training steps to perform. If set, overrides num_train_epochs.",
+    )
+
+    # Precision / performance
+    parser.add_argument(
+        "--bf16",
+        action="store_true",
+        help="Use bfloat16 precision for training. Requires a GPU that supports bfloat16 (e.g., A100)",
+    )
+    parser.add_argument(
+        "--tf32",
+        action="store_true",
+        help="Use TensorFloat-32 precision for training. Requires a GPU that supports TF32 (e.g., A100)",
+    )
+    parser.add_argument(
+        "--gradient_checkpointing",
+        action="store_true",
+        help="Use gradient checkpointing to save memory. This will slow down training but reduce memory usage.",
+    )
+    parser.add_argument(
+        "--attn_implementation",
+        type=str,
+        default="eager",
+        help=(
+            "Attention implementation to use: 'eager', 'sdpa', 'flash_attention_2', "
+            "'flash_attention_3' or 'flash_attention_4'. Which flash variant works depends "
+            "on the installed package - flash-attn-4 only provides 'flash_attention_4' "
+            "(it has no v2 API) and wants --bf16 so the dtype is explicit."
+        ),
+    )
+
+    # Batch sizes
+    parser.add_argument("--per_device_train_batch_size", type=int, default=8)
+    parser.add_argument("--per_device_eval_batch_size", type=int, default=8)
+    parser.add_argument("--gradient_accumulation_steps", type=int, default=1)
+
+    # Hub / reporting
+    parser.add_argument("--hub_token", type=str, default=None)
+    parser.add_argument("--hub_model_id", type=str, default=None)
+    parser.add_argument(
+        "--report_to",
+        type=str,
+        nargs="+",
+        default="none",
+        help=(
+            "Integrations to report results and logs to (default 'none'). Common values: "
+            "'tensorboard', 'wandb', 'codecarbon', 'trackio'. See "
+            "https://huggingface.co/docs/transformers/main/en/main_classes/trainer#transformers.TrainingArguments.report_to"
+        ),
+    )
+    parser.add_argument("--wandb_project", type=str, default="Polyglot")
 
 
 def load_tokenizer(
