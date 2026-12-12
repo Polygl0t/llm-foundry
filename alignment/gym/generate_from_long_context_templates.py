@@ -77,6 +77,8 @@ import uuid
 from collections import Counter
 from pathlib import Path
 
+from generation_utils import add_common_gym_args, count_sample_issues, write_samples
+from generation_utils import validate_base_sample as validate_sample
 from long_context_templates import (
     HAYSTACK_TASK_TYPES,
     LONG_CONTEXT_TASK_TYPES,
@@ -85,7 +87,6 @@ from long_context_templates import (
 )
 from tasks_metadata import HAYSTACK_DEFAULTS, LONG_CONTEXT_DEFAULTS
 from transformers import AutoTokenizer
-
 from utils import ADJETIVOS, SUBSTANTIVOS, VERBOS
 
 # Verifier ID mapping
@@ -615,18 +616,6 @@ def _build_word_list(template, task_type, num_words):
 
 
 #  Validation
-def validate_sample(sample):
-    """Return a list of issues (empty means valid)."""
-    issues = []
-    if not sample.get("prompt", "").strip():
-        issues.append("Empty prompt")
-    if not sample.get("verifier_id_list"):
-        issues.append("Empty verifier_id_list")
-    if len(sample.get("verifier_id_list", [])) != len(sample.get("kwargs", [])):
-        issues.append("verifier_id_list and kwargs length mismatch")
-    return issues
-
-
 #  Main
 def main(args):
     output_path = Path(args.output_file)
@@ -764,13 +753,7 @@ def main(args):
             sample_counter += 1
 
     # Validate
-    total_issues = 0
-    for s in samples:
-        issues = validate_sample(s)
-        if issues:
-            total_issues += len(issues)
-            if args.verbose:
-                print(f"  ID {s['id']}: {issues}")
+    total_issues = count_sample_issues(samples, validate_sample, verbose=args.verbose)
 
     unique_count = len({s["id"] for s in samples})
 
@@ -789,17 +772,8 @@ def main(args):
     assert total_issues == 0, f"FAIL: {total_issues} validation issues found"
 
     # Write output
-    use_jsonl = output_path.suffix.lower() == ".jsonl"
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(output_path, "w", encoding="utf-8") as f:
-        if use_jsonl:
-            for sample in samples:
-                f.write(json.dumps(sample, ensure_ascii=False) + "\n")
-        else:
-            json.dump(samples, f, ensure_ascii=False, indent=2)
-
-    fmt = "JSONL" if use_jsonl else "JSON"
-    print(f"\nOutput written to: {output_path} ({fmt})")
+    write_samples(samples, output_path)
 
 
 if __name__ == "__main__":
@@ -808,12 +782,7 @@ if __name__ == "__main__":
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
 
-    parser.add_argument(
-        "--output_file",
-        type=str,
-        required=True,
-        help="Path to output JSON/JSONL file.",
-    )
+    add_common_gym_args(parser, verbose_help="Print detailed validation info.")
     parser.add_argument(
         "--num_samples",
         type=int,
@@ -859,17 +828,6 @@ if __name__ == "__main__":
         default=None,
         choices=LONG_CONTEXT_TASK_TYPES,
         help="Restrict generation to these task types (default: all).",
-    )
-    parser.add_argument(
-        "--seed",
-        type=int,
-        default=42,
-        help="Random seed for reproducibility (default: 42).",
-    )
-    parser.add_argument(
-        "--verbose",
-        action="store_true",
-        help="Print detailed validation info.",
     )
     parser.add_argument(
         "--cache_dir",

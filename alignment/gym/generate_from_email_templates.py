@@ -37,6 +37,13 @@ import json
 import random
 from pathlib import Path
 
+from generation_utils import (
+    add_common_gym_args,
+    count_sample_issues,
+    validate_prompt,
+    validate_verifier_kwargs_length,
+    write_samples,
+)
 from tasks_metadata import (
     EMAIL_ALL_FIELDS,
     EMAIL_DEFAULTS,
@@ -283,19 +290,13 @@ def build_email_sample(email_text, fields, injected_values, rng):
 # Validation
 def validate_email_sample(sample):
     """Return a list of validation issues for an email sample (empty = valid)."""
-    issues = []
-
-    n_ids = len(sample.get("verifier_id_list", []))
-    n_kw = len(sample.get("kwargs", []))
-    if n_ids != n_kw:
-        issues.append(f"verifier_id_list length ({n_ids}) != kwargs length ({n_kw})")
+    issues = validate_verifier_kwargs_length(sample, include_lengths=True)
 
     for iid in sample.get("verifier_id_list", []):
         if iid not in EMAIL_TASK_IDS:
             issues.append(f"Unknown email task ID: {iid}")
 
-    if not sample.get("prompt", "").strip():
-        issues.append("Empty prompt")
+    issues.extend(validate_prompt(sample))
 
     vids = sample.get("verifier_id_list", [])
     if "email:json_format" not in vids:
@@ -417,13 +418,7 @@ def main(args):
         samples.append(sample)
 
     # Validate all samples
-    total_issues = 0
-    for s in samples:
-        issues = validate_email_sample(s)
-        if issues:
-            total_issues += len(issues)
-            if args.verbose:
-                print(f"  ID {s['id']}: {issues}")
+    total_issues = count_sample_issues(samples, validate_email_sample, verbose=args.verbose)
 
     unique_ids = len({s["id"] for s in samples})
 
@@ -440,16 +435,7 @@ def main(args):
     assert total_issues == 0, f"FAIL: {total_issues} validation issues found"
     assert unique_ids == len(samples), f"FAIL: {len(samples) - unique_ids} duplicate samples"
 
-    use_jsonl = output_path.suffix.lower() == ".jsonl"
-    with open(output_path, "w", encoding="utf-8") as f:
-        if use_jsonl:
-            for s in samples:
-                f.write(json.dumps(s, ensure_ascii=False) + "\n")
-        else:
-            json.dump(samples, f, ensure_ascii=False, indent=2)
-
-    fmt = "JSONL" if use_jsonl else "JSON"
-    print(f"\nOutput written to: {output_path} ({fmt})")
+    write_samples(samples, output_path)
 
 
 if __name__ == "__main__":
@@ -464,11 +450,10 @@ if __name__ == "__main__":
         required=True,
         help="Path to the JSONL file containing emails (one per line, 'email' key).",
     )
-    parser.add_argument(
-        "--output_file",
-        type=str,
-        required=True,
-        help="Path for the output JSON or JSONL file.",
+    add_common_gym_args(
+        parser,
+        output_help="Path for the output JSON or JSONL file.",
+        verbose_help="Print per-sample validation warnings.",
     )
     parser.add_argument(
         "--num_samples",
@@ -489,17 +474,6 @@ if __name__ == "__main__":
         default=EMAIL_DEFAULTS["max_fields"],
         help=f"Maximum number of JSON fields to request per sample "
         f"(default: {EMAIL_DEFAULTS['max_fields']}).",
-    )
-    parser.add_argument(
-        "--seed",
-        type=int,
-        default=42,
-        help="Random seed for reproducibility (default: 42).",
-    )
-    parser.add_argument(
-        "--verbose",
-        action="store_true",
-        help="Print per-sample validation warnings.",
     )
     args = parser.parse_args()
     main(args)

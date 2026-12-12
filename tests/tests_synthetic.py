@@ -10,9 +10,11 @@ Requirements:
 - datasets
 """
 
+import argparse
 import importlib
 import json
 import os
+import runpy
 import sys
 import tempfile
 import time
@@ -34,13 +36,14 @@ sys.modules.setdefault("datatrove.utils.logging", MagicMock(logger=MagicMock()))
 
 from utils import (  # noqa: E402
     DatasetLoader,
+    build_sampling_params,
     chunk_text,
     constitutional_generation,
     critique_response,
     detect_failure_reason,
     get_nvidia_smi_vram,
-    get_starting_row,
     iter_jsonl,
+    prepare_output_file,
     revise_response,
     run_cai_rollouts,
     run_rollouts,
@@ -124,24 +127,107 @@ def test_detect_failure_reason_handles_known_failures_and_empty_inputs():
         assert detect_failure_reason(None) is None
 
 
-def test_get_starting_row_resumes_from_valid_rows_and_ignores_bad_lines():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        assert get_starting_row("/nonexistent/file.jsonl", row_start=10) == 10
-        assert get_starting_row("/nonexistent/file.jsonl", row_start=0) == 0
-        assert get_starting_row(os.path.join(tmpdir, "missing.jsonl"), row_start=None) == 0
+def test_build_sampling_params_forwards_generation_options_and_eos():
+    args = argparse.Namespace(
+        max_length=128,
+        num_return_sequences=3,
+        temperature=0.7,
+        repetition_penalty=1.2,
+        top_k=11,
+        top_p=0.9,
+    )
+    tokenizer = MagicMock(eos_token="<eos>", eos_token_id=42)
+    with patch("utils.SamplingParams") as sampling_params:
+        assert build_sampling_params(args, tokenizer) is sampling_params.return_value
+    sampling_params.assert_called_once_with(
+        max_tokens=128,
+        stop=["<eos>"],
+        stop_token_ids=[42],
+        n=3,
+        temperature=0.7,
+        repetition_penalty=1.2,
+        top_k=11,
+        top_p=0.9,
+    )
 
-        progress_path = os.path.join(tmpdir, "progress.jsonl")
-        with open(progress_path, "w", encoding="utf-8") as handle:
-            handle.write("not json at all\n")
-            for row in [0, 5, 3, 10, 7]:
-                handle.write(json.dumps({"row": row}) + "\n")
-            handle.write("{bad json\n")
 
-        assert get_starting_row(progress_path, row_start=None) == 11
+def test_prepare_output_file_creates_and_resumes_without_truncating(tmp_path):
+    output_dir = tmp_path / "nested" / "output"
+    output_path = output_dir / "samples.jsonl"
+    args = argparse.Namespace(
+        output_dir=str(output_dir), output_file=output_path.name, row_start=None
+    )
 
-        empty_path = os.path.join(tmpdir, "empty.jsonl")
-        open(empty_path, "w", encoding="utf-8").close()
-        assert get_starting_row(empty_path, row_start=None) == 0
+    assert prepare_output_file(args) == (str(output_path), 0)
+    assert output_path.read_bytes() == b""
+
+    progress = '{"row": 3}\nnot json\n{"row": "8"}\n{"row": 5}\n{"row": "bad"}\n{}\n'
+    output_path.write_text(progress, encoding="utf-8")
+    assert prepare_output_file(args) == (str(output_path), 9)
+    args.row_start = 0
+    assert prepare_output_file(args) == (str(output_path), 0)
+    assert output_path.read_text(encoding="utf-8") == progress
+
+
+def test_generation_entry_points_resume_with_their_own_rollout_options(tmp_path):
+    dataset_path = tmp_path / "source.jsonl"
+    rows = [{"text": "Already processed"}, {"text": "Next prompt"}]
+    _write_jsonl(dataset_path, rows)
+    constitution_path = tmp_path / "constitution.md"
+    constitution_path.write_text("Be concise.", encoding="utf-8")
+
+    for script_name, rollout_name, local_args, expected in (
+        (
+            "generate",
+            "run_rollouts",
+            ["--text_column", "text", "--system", "Summarize.", "--chunk_once"],
+            {"text_column": "text", "system": "Summarize.", "chunk_once": True},
+        ),
+        (
+            "generate_cai",
+            "run_cai_rollouts",
+            [
+                "--prompt_column",
+                "text",
+                "--constitution_file",
+                str(constitution_path),
+                "--enable_critique",
+            ],
+            {"prompt_column": "text", "system": "Be concise.", "enable_critique": True},
+        ),
+    ):
+        script_path = os.path.join(SYNTHETIC_DIR, f"{script_name}.py")
+        output_dir = tmp_path / script_name
+        output_dir.mkdir()
+        output_path = output_dir / "output.jsonl"
+        _write_jsonl(output_path, [{"row": 0}])
+        argv = [
+            script_path,
+            "--model_name_or_path",
+            "mock-model",
+            "--dataset_path",
+            str(dataset_path),
+            "--output_dir",
+            str(output_dir),
+            "--cache_dir",
+            str(tmp_path / "cache"),
+            "--enable_thinking",
+            *local_args,
+        ]
+        with (
+            patch.object(sys, "argv", argv),
+            patch("utils.setup_triton_cache"),
+            patch("utils.load_model_and_tokenizer", return_value=(MagicMock(), MagicMock())),
+            patch(f"utils.{rollout_name}") as rollout,
+        ):
+            runpy.run_path(script_path, run_name="__main__")
+
+        rollout.assert_called_once()
+        assert rollout.call_args.args == (rows[1], 1)
+        assert rollout.call_args.kwargs["file_path"] == str(output_path)
+        assert rollout.call_args.kwargs["enable_thinking"] is True
+        assert {name: rollout.call_args.kwargs[name] for name in expected} == expected
+        assert _read_jsonl(output_path) == [{"row": 0}]
 
 
 def test_iter_jsonl_skips_blank_malformed_and_non_object_lines():
@@ -151,14 +237,13 @@ def test_iter_jsonl_skips_blank_malformed_and_non_object_lines():
         path = os.path.join(tmpdir, "mixed.jsonl")
         Path(path).write_text('{"a": 1}\n\n{bad\n[1, 2]\n3\n{"b": 2}\n', encoding="utf-8")
         assert list(iter_jsonl(path)) == [{"a": 1}, {"b": 2}]
-        assert get_starting_row(path, row_start=None) == 0
 
 
-def test_save_samples_appends_jsonl_with_chunk_and_metadata():
+def test_save_samples_appends_utf8_jsonl_with_chunk_and_metadata():
     with tempfile.TemporaryDirectory() as tmpdir:
         output_path = os.path.join(tmpdir, "output.jsonl")
 
-        save_samples(output_path, row=0, seed_text="Hello", rollouts=["One"], metadata={})
+        save_samples(output_path, row=0, seed_text="Olá", rollouts=["One"], metadata={})
         save_samples(
             output_path,
             row=1,
@@ -170,7 +255,7 @@ def test_save_samples_appends_jsonl_with_chunk_and_metadata():
 
         records = _read_jsonl(output_path)
         assert records == [
-            {"row": 0, "seed_text": "Hello", "rollouts": ["One"], "chunk": None, "metadata": {}},
+            {"row": 0, "seed_text": "Olá", "rollouts": ["One"], "chunk": None, "metadata": {}},
             {
                 "row": 1,
                 "seed_text": "Chunked",
@@ -179,16 +264,7 @@ def test_save_samples_appends_jsonl_with_chunk_and_metadata():
                 "metadata": {"source": "test"},
             },
         ]
-        assert get_starting_row(output_path, row_start=None) == 2
-
-
-def test_save_samples_keeps_unicode_unescaped():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        output_path = os.path.join(tmpdir, "output.jsonl")
-        save_samples(output_path, row=0, seed_text="Olá", rollouts=["ótimo"], metadata={})
-
         assert "Olá" in Path(output_path).read_text(encoding="utf-8")
-        assert _read_jsonl(output_path)[0]["seed_text"] == "Olá"
 
 
 def test_save_cai_sample_preserves_nested_results_metadata_and_unicode():
@@ -423,29 +499,26 @@ RESPONSE_WITH_THINKING = (
 )
 
 
-def test_critique_response_excludes_previous_thinking_block():
-    """
-    The critique prompt must not carry over the previous answer's thinking block.
-    """
+def test_critique_response_keeps_answers_and_strips_previous_thinking():
     tokenizer = _mock_chat_tokenizer()
     model = _mock_capturing_model()
+    plain_answer = "The capital is Paris."
 
     critique_response(
         model=model,
         tokenizer=tokenizer,
         user_prompt="What is the capital of France?",
-        responses=[RESPONSE_WITH_THINKING],
+        responses=[RESPONSE_WITH_THINKING, plain_answer],
         system="Be helpful.",
         sampling_params=MagicMock(),
         enable_thinking=True,
     )
 
-    user_turn = model.captured_prompts[0][0].split("<|user|>", 1)[1]
-
-    assert "<think>" not in user_turn
-    assert "</think>" not in user_turn
-    # The answer itself must stay, otherwise the critique has nothing to judge.
-    assert "Paris is the capital of France." in user_turn
+    thinking_prompt, plain_prompt = model.captured_prompts[0]
+    assert "<think>" not in thinking_prompt
+    assert "</think>" not in thinking_prompt
+    assert "Paris is the capital of France." in thinking_prompt
+    assert plain_answer in plain_prompt
 
 
 def test_revise_response_excludes_previous_thinking_blocks():
@@ -474,30 +547,6 @@ def test_revise_response_excludes_previous_thinking_blocks():
     assert "</think>" not in user_turn
     assert "Paris is the capital of France." in user_turn
     assert "Be more concise." in user_turn
-
-
-def test_critique_response_preserves_answer_without_thinking_block():
-    """A response with no thinking block must reach the prompt exactly as written.
-
-    This guards against over-cleaning: removing a thinking block must not remove the
-    answer along with it.
-    """
-    tokenizer = _mock_chat_tokenizer()
-    model = _mock_capturing_model()
-
-    critique_response(
-        model=model,
-        tokenizer=tokenizer,
-        user_prompt="What is the capital of France?",
-        responses=["Paris is the capital of France."],
-        system="Be helpful.",
-        sampling_params=MagicMock(),
-        enable_thinking=False,
-    )
-
-    user_turn = model.captured_prompts[0][0].split("<|user|>", 1)[1]
-
-    assert "Paris is the capital of France." in user_turn
 
 
 def test_run_rollouts_generates_for_each_chunk_and_saves_metadata():

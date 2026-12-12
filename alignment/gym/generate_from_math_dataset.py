@@ -36,6 +36,11 @@ import operator
 import random
 from pathlib import Path
 
+if __package__:
+    from .generation_utils import add_common_gym_args, validate_base_sample, write_samples
+else:
+    from generation_utils import add_common_gym_args, validate_base_sample, write_samples
+
 # The math-problems.jsonl file is expected to be in the same directory as this script, under
 # an "assets" subdirectory.
 ASSETS_DIR = Path(__file__).parent / "assets"
@@ -171,13 +176,7 @@ def build_sample(question, answer, relaxed=True):
 
 def validate_sample(sample):
     """Return a list of issues (empty means valid)."""
-    issues = []
-    if not sample.get("prompt", "").strip():
-        issues.append("Empty prompt")
-    if not sample.get("verifier_id_list"):
-        issues.append("Empty verifier_id_list")
-    if len(sample.get("verifier_id_list", [])) != len(sample.get("kwargs", [])):
-        issues.append("verifier_id_list and kwargs length mismatch")
+    issues = validate_base_sample(sample)
     first_kw = sample.get("kwargs", ["{}"])[0]
     if isinstance(first_kw, str):
         first_kw = json.loads(first_kw)
@@ -265,16 +264,7 @@ def main(args):
     assert total_issues == 0, f"FAIL: {total_issues} validation issues found"
 
     # Write output
-    use_jsonl = output_path.suffix.lower() == ".jsonl"
-    with open(output_path, "w", encoding="utf-8") as f:
-        if use_jsonl:
-            for sample in samples:
-                f.write(json.dumps(sample, ensure_ascii=False) + "\n")
-        else:
-            json.dump(samples, f, ensure_ascii=False, indent=2)
-
-    fmt = "JSONL" if use_jsonl else "JSON"
-    print(f"\nOutput written to: {output_path} ({fmt})")
+    write_samples(samples, output_path)
 
 
 if __name__ == "__main__":
@@ -283,12 +273,7 @@ if __name__ == "__main__":
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
 
-    parser.add_argument(
-        "--output_file",
-        type=str,
-        required=True,
-        help="Path to output JSON/JSONL file.",
-    )
+    add_common_gym_args(parser)
     parser.add_argument(
         "--num_samples",
         type=int,
@@ -302,17 +287,6 @@ if __name__ == "__main__":
         type=int,
         default=0,
         help="Number of synthetic problems to generate via math_generator (default: 0).",
-    )
-    parser.add_argument(
-        "--seed",
-        type=int,
-        default=42,
-        help="Random seed for reproducibility (default: 42).",
-    )
-    parser.add_argument(
-        "--verbose",
-        action="store_true",
-        help="Print detailed validation warnings.",
     )
     args = parser.parse_args()
 

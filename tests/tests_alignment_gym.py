@@ -1957,6 +1957,62 @@ def test_33_letterfrequency_kwargs_less_than_uses_higher_threshold():
         )
 
 
+def test_34_gym_writer_preserves_json_and_jsonl_formats(tmp_path, capsys):
+    from generation_utils import write_samples
+
+    prompt = "a\u00e7\u00e3o"
+    json_path = tmp_path / "samples.json"
+    jsonl_path = tmp_path / "samples.JSONL"
+    write_samples([{"prompt": prompt}], json_path)
+    write_samples([{"prompt": "old"}], jsonl_path)
+    write_samples([{"prompt": prompt}, {"prompt": "new"}], jsonl_path)
+
+    assert json_path.read_text(encoding="utf-8") == f'[\n  {{\n    "prompt": "{prompt}"\n  }}\n]'
+    assert (
+        jsonl_path.read_text(encoding="utf-8") == f'{{"prompt": "{prompt}"}}\n{{"prompt": "new"}}\n'
+    )
+    output = capsys.readouterr().out
+    assert f"Output written to: {json_path} (JSON)" in output
+    assert f"Output written to: {jsonl_path} (JSONL)" in output
+
+
+def test_35_gym_base_validation_counts_individual_issues(capsys):
+    from generation_utils import (
+        count_sample_issues,
+        validate_base_sample,
+        validate_verifier_kwargs_length,
+    )
+
+    invalid = {"id": "invalid", "prompt": " ", "verifier_id_list": [], "kwargs": ["{}"]}
+    valid = {"id": "valid", "prompt": "A prompt", "verifier_id_list": ["test"], "kwargs": ["{}"]}
+    issues = [
+        "Empty prompt",
+        "Empty verifier_id_list",
+        "verifier_id_list and kwargs length mismatch",
+    ]
+    assert validate_base_sample(invalid) == issues
+    assert validate_verifier_kwargs_length(invalid, include_lengths=True) == [
+        "verifier_id_list length (0) != kwargs length (1)"
+    ]
+    assert count_sample_issues([invalid, valid], validate_base_sample) == len(issues)
+    assert not capsys.readouterr().out
+    assert count_sample_issues([invalid, valid], validate_base_sample, verbose=True) == len(issues)
+    assert capsys.readouterr().out == f"  ID invalid: {issues}\n"
+
+
+def test_36_common_gym_args_defaults_and_overrides():
+    import argparse
+
+    from generation_utils import add_common_gym_args
+
+    parser = argparse.ArgumentParser()
+    add_common_gym_args(parser)
+    defaults = parser.parse_args(["--output_file", "samples.json"])
+    assert vars(defaults) == {"output_file": "samples.json", "seed": 42, "verbose": False}
+    overrides = parser.parse_args(["--output_file", "samples.jsonl", "--seed", "0", "--verbose"])
+    assert vars(overrides) == {"output_file": "samples.jsonl", "seed": 0, "verbose": True}
+
+
 # %%
 #######################################
 # Summary

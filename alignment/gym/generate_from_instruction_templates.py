@@ -25,6 +25,13 @@ import json
 import random
 from pathlib import Path
 
+from generation_utils import (
+    add_common_gym_args,
+    count_sample_issues,
+    validate_prompt,
+    validate_verifier_kwargs_length,
+    write_samples,
+)
 from instruction_templates import TEMPLATES
 from tasks_metadata import (
     ALL_VERIFIER_IDS,
@@ -180,12 +187,7 @@ def _semantic_instruction_issues(sample):
 
 def validate_sample(sample):
     """Return a list of issues (empty means valid)."""
-    issues = []
-
-    n_ids = len(sample.get("verifier_id_list", []))
-    n_kw = len(sample.get("kwargs", []))
-    if n_ids != n_kw:
-        issues.append(f"verifier_id_list length ({n_ids}) != kwargs length ({n_kw})")
+    issues = validate_verifier_kwargs_length(sample, include_lengths=True)
 
     for iid in sample.get("verifier_id_list", []):
         if iid not in ALL_VERIFIER_IDS:
@@ -196,8 +198,7 @@ def validate_sample(sample):
 
     issues.extend(_semantic_instruction_issues(sample))
 
-    if not sample.get("prompt", "").strip():
-        issues.append("Empty prompt")
+    issues.extend(validate_prompt(sample))
 
     # Verify each modifier description appears in the prompt
     for i, iid in enumerate(sample.get("verifier_id_list", [])):
@@ -263,13 +264,7 @@ def main(args):
         samples.append(sample)
 
     # Validate
-    total_issues = 0
-    for s in samples:
-        issues = validate_sample(s)
-        if issues:
-            total_issues += len(issues)
-            if args.verbose:
-                print(f"  ID {s['id']}: {issues}")
+    total_issues = count_sample_issues(samples, validate_sample, verbose=args.verbose)
 
     conflict_free = sum(1 for s in samples if is_combination_valid(s["verifier_id_list"]))
     unique_ids = len({s["id"] for s in samples})
@@ -296,16 +291,7 @@ def main(args):
     assert total_issues == 0, f"FAIL: {total_issues} validation issues found"
 
     #  Write output
-    use_jsonl = output_path.suffix.lower() == ".jsonl"
-    with open(output_path, "w", encoding="utf-8") as f:
-        if use_jsonl:
-            for sample in samples:
-                f.write(json.dumps(sample, ensure_ascii=False) + "\n")
-        else:
-            json.dump(samples, f, ensure_ascii=False, indent=2)
-
-    fmt = "JSONL" if use_jsonl else "JSON"
-    print(f"\nOutput written to: {output_path} ({fmt})")
+    write_samples(samples, output_path)
 
 
 if __name__ == "__main__":
@@ -314,23 +300,12 @@ if __name__ == "__main__":
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
 
-    parser.add_argument(
-        "--output_file",
-        type=str,
-        required=True,
-        help="Path to output JSON file.",
-    )
+    add_common_gym_args(parser, output_help="Path to output JSON file.")
     parser.add_argument(
         "--num_samples",
         type=int,
         default=500,
         help="Total number of samples to generate (default: 500).",
-    )
-    parser.add_argument(
-        "--seed",
-        type=int,
-        default=42,
-        help="Random seed for reproducibility (default: 42).",
     )
     parser.add_argument(
         "--min_modifiers",
@@ -343,11 +318,6 @@ if __name__ == "__main__":
         type=int,
         default=4,
         help="Maximum number of instruction modifiers per sample (default: 4).",
-    )
-    parser.add_argument(
-        "--verbose",
-        action="store_true",
-        help="Print detailed validation warnings.",
     )
     args = parser.parse_args()
 

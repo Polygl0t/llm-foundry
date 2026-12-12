@@ -30,6 +30,13 @@ import json
 import random
 from pathlib import Path
 
+from generation_utils import (
+    add_common_gym_args,
+    count_sample_issues,
+    validate_prompt,
+    validate_verifier_kwargs_length,
+    write_samples,
+)
 from tasks_metadata import (
     TOOL_CALL_TASK_IDS,
 )
@@ -524,19 +531,13 @@ def build_tool_call_sample(
 # Validation
 def validate_tool_call_sample(sample):
     """Return a list of validation issue strings (empty list = valid)."""
-    issues = []
-
-    n_ids = len(sample.get("verifier_id_list", []))
-    n_kw = len(sample.get("kwargs", []))
-    if n_ids != n_kw:
-        issues.append(f"verifier_id_list length ({n_ids}) != kwargs length ({n_kw})")
+    issues = validate_verifier_kwargs_length(sample, include_lengths=True)
 
     for iid in sample.get("verifier_id_list", []):
         if iid not in TOOL_CALL_TASK_IDS:
             issues.append(f"Unknown tool-call task ID: {iid}")
 
-    if not sample.get("prompt", "").strip():
-        issues.append("Empty prompt")
+    issues.extend(validate_prompt(sample))
 
     allowed_keys = {"id", "prompt", "verifier_id_list", "kwargs"}
     extra_keys = set(sample.keys()) - allowed_keys
@@ -629,13 +630,7 @@ def main(args):
     rng_shuffle = random.Random(args.seed)
     rng_shuffle.shuffle(samples)
 
-    total_issues = 0
-    for s in samples:
-        issues = validate_tool_call_sample(s)
-        if issues:
-            total_issues += len(issues)
-            if args.verbose:
-                print(f"  ID {s['id']}: {issues}")
+    total_issues = count_sample_issues(samples, validate_tool_call_sample, verbose=args.verbose)
 
     n_valid = sum(
         1 for s in samples if any(json.loads(kw).get("expect_call") is True for kw in s["kwargs"])
@@ -658,16 +653,7 @@ def main(args):
     assert unique_ids == len(samples), f"FAIL: {len(samples) - unique_ids} duplicate samples"
     assert total_issues == 0, f"FAIL: {total_issues} validation issues found"
 
-    use_jsonl = output_path.suffix.lower() == ".jsonl"
-    with open(output_path, "w", encoding="utf-8") as f:
-        if use_jsonl:
-            for sample in samples:
-                f.write(json.dumps(sample, ensure_ascii=False) + "\n")
-        else:
-            json.dump(samples, f, ensure_ascii=False, indent=2)
-
-    fmt = "JSONL" if use_jsonl else "JSON"
-    print(f"\nOutput written to: {output_path} ({fmt})")
+    write_samples(samples, output_path)
 
 
 if __name__ == "__main__":
@@ -676,23 +662,12 @@ if __name__ == "__main__":
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
 
-    parser.add_argument(
-        "--output_file",
-        type=str,
-        required=True,
-        help="Path to output JSON/JSONL file.",
-    )
+    add_common_gym_args(parser)
     parser.add_argument(
         "--num_samples",
         type=int,
         default=500,
         help="Total number of samples to generate (default: 500).",
-    )
-    parser.add_argument(
-        "--seed",
-        type=int,
-        default=42,
-        help="Random seed for reproducibility (default: 42).",
     )
     parser.add_argument(
         "--min_tools",
@@ -723,10 +698,5 @@ if __name__ == "__main__":
         type=str,
         default=None,
         help="Path to tools.json (default: assets/tools.json).",
-    )
-    parser.add_argument(
-        "--verbose",
-        action="store_true",
-        help="Print detailed validation warnings.",
     )
     main(parser.parse_args())
