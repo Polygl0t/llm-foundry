@@ -46,6 +46,7 @@ from utils import (
     add_common_trainer_args,
     device_map_for,
     fsdp_cpu_ram_efficient_loading,
+    fsdp_version,
     get_logger,
     has_column,
     install_trl_fsdp_auto_wrap,
@@ -78,6 +79,79 @@ LOSS_DESCRIPTIONS = {
 }
 
 
+def load_dpo_model(path, model_kwargs, *, load_weights):
+    if load_weights:
+        return transformers.AutoModelForCausalLM.from_pretrained(path, **model_kwargs)
+
+    from accelerate import init_empty_weights
+    from transformers.initialization import no_init_weights
+
+    config = transformers.AutoConfig.from_pretrained(
+        path,
+        cache_dir=model_kwargs["cache_dir"],
+        trust_remote_code=model_kwargs["trust_remote_code"],
+    )
+    config.use_cache = model_kwargs["use_cache"]
+    # Keep non-persistent buffers such as rotary embeddings initialized for FSDP2.
+    with init_empty_weights(include_buffers=False), no_init_weights():
+        model = transformers.AutoModelForCausalLM.from_config(
+            config,
+            attn_implementation=model_kwargs["attn_implementation"],
+            dtype=model_kwargs["dtype"],
+            trust_remote_code=model_kwargs["trust_remote_code"],
+        )
+    model.tie_weights()
+    return model
+
+
+class RamEfficientDPOTrainer(trl.DPOTrainer):
+    def _prepare_for_training(self, max_steps, train_dataloader, resume_from_checkpoint):
+        from accelerate.utils import DynamoBackend
+        from accelerate.utils.fsdp_utils import fsdp2_apply_ac, fsdp2_prepare_model
+        from torch.distributed.fsdp import FSDPModule
+
+        accelerator = self.accelerator
+        if not accelerator.is_fsdp2:
+            raise RuntimeError(
+                "DPO CPU RAM-efficient loading requires an active FSDP2 accelerator."
+            )
+        if accelerator.state.dynamo_plugin.backend != DynamoBackend.NO:
+            raise RuntimeError(
+                "DPO CPU RAM-efficient FSDP2 loading does not support Dynamo compilation."
+            )
+
+        policy = self.model
+        if not isinstance(policy, FSDPModule):
+            if self.optimizer is not None:
+                raise RuntimeError(
+                    "The FSDP2 policy must be sharded before creating its optimizer."
+                )
+            if accelerator.state.fsdp_plugin.activation_checkpointing:
+                accelerator.state.fsdp_plugin.set_auto_wrap_policy(policy)
+                policy = fsdp2_apply_ac(accelerator, policy)
+            self.model = self.model_wrapped = policy = fsdp2_prepare_model(accelerator, policy)
+
+        # Accelerate normally remaps optimizer parameters by data pointer after sharding.
+        # Meta parameters share a null pointer, so shard first and skip that remapping.
+        prepare_fsdp2 = accelerator._prepare_fsdp2
+
+        def prepare(*args):
+            if not any(obj is policy for obj in args):
+                return prepare_fsdp2(*args)
+            prepared = iter(prepare_fsdp2(*(obj for obj in args if obj is not policy)))
+            if not any(model is policy for model in accelerator._models):
+                accelerator._models.append(policy)
+            return tuple(policy if obj is policy else next(prepared) for obj in args)
+
+        accelerator._prepare_fsdp2 = prepare
+        try:
+            return super()._prepare_for_training(
+                max_steps, train_dataloader, resume_from_checkpoint
+            )
+        finally:
+            accelerator._prepare_fsdp2 = prepare_fsdp2
+
+
 def main(args):
     logger = get_logger("DPO-Trainer")
 
@@ -88,15 +162,16 @@ def main(args):
     fsdp_enabled = is_fsdp_enabled(state)
     validate_fsdp_export(state, logger)
 
-    # Under FSDP2 this trainer shards BOTH the policy and the reference model, the
-    # reference through TRL's own `prepare_fsdp` (trl/models/utils.py).
-    if fsdp_enabled and fsdp_cpu_ram_efficient_loading(state):
+    version = fsdp_version(state)
+    efficient_loading = fsdp_cpu_ram_efficient_loading(state)
+    if efficient_loading and (version != 2 or not args.ref_model_name_or_path):
         raise RuntimeError(
-            "FSDP + fsdp_cpu_ram_efficient_loading is not supported by the DPO trainer: the reference "
-            "model is sharded by TRL's `prepare_fsdp`, which does not broadcast rank 0's weights, so "
-            "every rank but 0 would compute reference log-probs from uninitialised parameters. Set "
-            "`fsdp_cpu_ram_efficient_loading: false` in the accelerate config (see "
-            "alignment/configs/.fsdp_config.yaml). SFT is not affected and may keep it enabled."
+            "DPO CPU RAM-efficient loading requires FSDP2 and an explicit --ref_model_name_or_path."
+        )
+    if version == 2 and args.precompute_ref_log_probs:
+        raise RuntimeError(
+            "TRL's reference log-prob precomputation does not support FSDP2 sharded weights. "
+            "Omit --precompute_ref_log_probs to score the reference during training."
         )
 
     dataset = load_and_shuffle_dataset(args, state, logger)
@@ -146,15 +221,16 @@ def main(args):
         "use_cache": not args.gradient_checkpointing,
     }
 
-    model = transformers.AutoModelForCausalLM.from_pretrained(
-        args.model_name_or_path, **model_kwargs
-    )
+    load_weights = not efficient_loading or master_process
+    model = load_dpo_model(args.model_name_or_path, model_kwargs, load_weights=load_weights)
 
     # Load reference model if specified, otherwise set to None
     if args.ref_model_name_or_path is not None:
-        ref_model = transformers.AutoModelForCausalLM.from_pretrained(
-            args.ref_model_name_or_path, **model_kwargs
+        ref_model = load_dpo_model(
+            args.ref_model_name_or_path, model_kwargs, load_weights=load_weights
         )
+        if efficient_loading:
+            ref_model.requires_grad_(False)
     else:
         ref_model = None
 
@@ -250,15 +326,19 @@ def main(args):
         run_name=f"{args.model_name_or_path.split('/')[-1]}-jobid-{jobid}-bs-{args.per_device_train_batch_size}-acumulation-{args.gradient_accumulation_steps}-ngpu-{torch.cuda.device_count()}-epochs-{args.num_train_epochs}",
     )
 
-    # TRL shards the reference model itself, inside `DPOTrainer.__init__`, and its
-    # FSDP2 branch wraps the whole model as ONE unit -- every reference forward
-    # would all-gather the entire checkpoint on every rank (an OOM trap). Here, we
-    # patch it to shard per decoder layer first; the policy is wrapped by accelerate
-    # later, which already does that.
-    install_trl_fsdp_auto_wrap(logger if master_process else None)
+    # Shard the reference per decoder layer and, for meta ranks, broadcast rank 0's weights
+    # inside DPOTrainer.__init__ before the reference is used.
+    trainer_class = RamEfficientDPOTrainer if efficient_loading else trl.DPOTrainer
+    installed = install_trl_fsdp_auto_wrap(
+        logger if master_process else None, sync_reference_weights=efficient_loading
+    )
+    if efficient_loading and not installed:
+        raise RuntimeError(
+            "Cannot install synchronized FSDP2 reference loading in this TRL version."
+        )
 
     # See https://huggingface.co/docs/trl/main/en/dpo_trainer#trl.DPOTrainer
-    trainer = trl.DPOTrainer(
+    trainer = trainer_class(
         model=model,
         ref_model=ref_model,
         processing_class=tokenizer,

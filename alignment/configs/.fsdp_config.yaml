@@ -39,13 +39,9 @@ fsdp_config:
   fsdp_activation_checkpointing: false
 
   # CPU RAM peak during model load.
-  # `true`: only rank 0 loads the weights.
+  # `true`: only global rank 0 loads the weights (DPO requires an explicit
+  # --ref_model_name_or_path and broadcasts both models' weights).
   # `false`: every rank loads the full (bf16) model on CPU, `fully_shard` shards it.
-  # Kept FALSE because it is only safe for a single model: the DPO trainer also shards a
-  # REFERENCE model through TRL's `prepare_fsdp`, which does not broadcast, so non-rank-0
-  # processes would keep empty tensors (silently wrong reference log-probs).
-  # `dpo_trainer.py` raises on that combination. Flip it to true for SFT-only runs if
-  # the rank-0 CPU peak is a problem.
   fsdp_cpu_ram_efficient_loading: false
 
   # Parameter Offloading: offload parameters to CPU when not in use.

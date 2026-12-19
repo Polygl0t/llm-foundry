@@ -29,6 +29,9 @@ import argparse
 import os
 import sys
 import tempfile
+from types import ModuleType, SimpleNamespace
+
+import pytest
 
 sys.pycache_prefix = os.path.join(tempfile.gettempdir(), "pycache")
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -97,9 +100,11 @@ sys.modules.setdefault("accelerate", FakeAccelerateModule)
 sys.modules.setdefault("datasets", FakeDatasetsModule)
 sys.modules.setdefault("transformers", FakeTransformersModule)
 
+import utils as alignment_utils  # noqa: E402
 from utils import (  # noqa: E402
     add_common_trainer_args,
     get_logger,
+    install_trl_fsdp_auto_wrap,
     load_and_shuffle_dataset,
     load_tokenizer,
     load_training_dataset,
@@ -147,6 +152,47 @@ def test_04_setupdistributedstate_identifies_worker_process():
     assert state.process_index == 2
     assert master_process is False
     FakeAccelerateModule.process_index = 0
+
+
+def test_trl_reference_uses_rank_zero_broadcast_when_ram_efficient(monkeypatch):
+    trl = ModuleType("trl")
+    trl.models = ModuleType("trl.models")
+    trl.models.utils = ModuleType("trl.models.utils")
+    trainer_module = ModuleType("trl.trainer.dpo_trainer")
+    fsdp_utils = ModuleType("accelerate.utils.fsdp_utils")
+    for module in (trl, trl.models, trl.models.utils, trainer_module, fsdp_utils):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    calls = []
+
+    def trl_prepare(model, accelerator):
+        calls.append("trl")
+        return model
+
+    def accelerate_prepare(model_accelerator, model):
+        assert model_accelerator is accelerator
+        calls.append("broadcast")
+        return model
+
+    fsdp_utils.fsdp2_prepare_model = accelerate_prepare
+    trainer_module.prepare_fsdp = trl.models.utils.prepare_fsdp = trl_prepare
+    monkeypatch.setattr(alignment_utils, "_TRL_PREPARE_FSDP_ORIGINAL", None)
+    monkeypatch.setattr(alignment_utils, "_fsdp2_wrap_children", lambda *_: calls.append("wrap"))
+
+    plugin = SimpleNamespace(fsdp_version=2, cpu_ram_efficient_loading=False)
+    accelerator = SimpleNamespace(state=SimpleNamespace(fsdp_plugin=plugin))
+    model = SimpleNamespace(eval=lambda: calls.append("eval"))
+
+    assert install_trl_fsdp_auto_wrap()
+    assert trainer_module.prepare_fsdp(model, accelerator) is model
+    assert calls == ["wrap", "trl"]
+
+    assert install_trl_fsdp_auto_wrap(sync_reference_weights=True)
+    with pytest.raises(RuntimeError, match="requires CPU RAM-efficient FSDP2"):
+        trainer_module.prepare_fsdp(model, accelerator)
+    plugin.cpu_ram_efficient_loading = True
+    assert trainer_module.prepare_fsdp(model, accelerator) is model
+    assert calls == ["wrap", "trl", "broadcast", "eval"]
 
 
 # %%

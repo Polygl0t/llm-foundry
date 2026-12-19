@@ -292,11 +292,13 @@ def _fsdp2_wrap_children(model, accelerator) -> int:
     return wrapped
 
 
-def install_trl_fsdp_auto_wrap(logger=None) -> bool:
+def install_trl_fsdp_auto_wrap(logger=None, *, sync_reference_weights: bool = False) -> bool:
     """Give the models TRL shards itself accelerate's per-layer FSDP2 granularity.
 
     Args:
         logger: Optional logger; the per-model granularity is reported once.
+        sync_reference_weights: Use Accelerate to broadcast rank 0's weights when
+            preparing a reference model under CPU RAM-efficient FSDP2.
 
     Returns:
         True when the patch is installed (or was already), False when TRL has no
@@ -309,14 +311,30 @@ def install_trl_fsdp_auto_wrap(logger=None) -> bool:
     except ImportError:
         return False
 
+    previous = getattr(trl_model_utils, "prepare_fsdp", None)
+    if previous is None:
+        return False
     if _TRL_PREPARE_FSDP_ORIGINAL is None:
-        _TRL_PREPARE_FSDP_ORIGINAL = trl_model_utils.prepare_fsdp
+        _TRL_PREPARE_FSDP_ORIGINAL = previous
     original = _TRL_PREPARE_FSDP_ORIGINAL
 
     def prepare_fsdp(model, accelerator):
         # The wrap classes come from `_no_split_modules`, so an inherited layer
         # name this checkpoint never instantiates has to go first.
         sanitize_no_split_modules(model, logger)
+        if sync_reference_weights:
+            if fsdp_version(accelerator.state) != 2 or not fsdp_cpu_ram_efficient_loading(
+                accelerator.state
+            ):
+                raise RuntimeError(
+                    "Synchronized reference loading requires CPU RAM-efficient FSDP2."
+                )
+            from accelerate.utils.fsdp_utils import fsdp2_prepare_model
+
+            model = fsdp2_prepare_model(accelerator, model)
+            model.eval()
+            return model
+
         wrapped = _fsdp2_wrap_children(model, accelerator)
         if wrapped and logger is not None:
             logger.info(
@@ -330,8 +348,10 @@ def install_trl_fsdp_auto_wrap(logger=None) -> bool:
     # module machinery (and is ~1000x faster).
     for module in list(sys.modules.values()):
         namespace = getattr(module, "__dict__", None)
-        if namespace is not None and namespace.get("prepare_fsdp") is original:
-            namespace["prepare_fsdp"] = prepare_fsdp
+        if namespace is not None:
+            bound = namespace.get("prepare_fsdp")
+            if bound is original or bound is previous:
+                namespace["prepare_fsdp"] = prepare_fsdp
     trl_model_utils.prepare_fsdp = prepare_fsdp
     return True
 

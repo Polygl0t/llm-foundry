@@ -51,7 +51,7 @@ Main parameters:
 
 Notes:
 - **Liger kernel (`--use_liger_kernel`) cannot be combined with `--precompute_ref_log_probs` (the fused loss never materialises logits, so TRL rejects the pair and the reference model is forwarded on the fly instead), and it only implements the `--loss_type` values `sigmoid`, `hinge`, `apo_zero`, `apo_down`, `robust`, `exo_pair`, `nca_pair`, `bco_pair`, `sppo_hard` and `discopop`. TRL's `ipo`, `aot`, `aot_pair` and `sft` have no kernel.
-- Under **FSDP** the Liger DPO loss is not usable (DTensor mismatch, see the backend section below) and the reference model is sharded too, so `fsdp_cpu_ram_efficient_loading` must stay `false`.
+- Under **FSDP2**, omit `--use_liger_kernel` and `--precompute_ref_log_probs`: the fused loss and TRL's reference cache can't handle sharded tensors. The reference is scored during training.
 
 ### `sft_trainer.py`
 
@@ -196,14 +196,14 @@ The SLURM scripts expose both through a single knob:
 
 ```bash
 BACKEND=fsdp sbatch sft_trainer.sh
-BACKEND=ddp  sbatch trainer_apo.sh
+BACKEND=ddp  sbatch dpo_trainer.sh
 ```
 
 ### FSDP-specific notes
 
-- `fsdp_cpu_ram_efficient_loading: false` is the shipped default. It is only safe for a *single* model: `dpo_trainer.py` also shards a REFERENCE model, through TRL's `prepare_fsdp`, which never broadcasts rank 0's weights, so every other rank would keep the placeholder tensors transformers allocated. `dpo_trainer.py` raises on that combination; SFT may set it to `true`.
+- `fsdp_cpu_ram_efficient_loading: false` is the shipped default. For DPO or APO on large models, set it to `true` in an FSDP2 config and pass an explicit `--ref_model_name_or_path` (it can be the same checkpoint as the policy). Only global rank 0 loads checkpoint weights; Accelerate broadcasts both models' weights as it shards them. Keep Dynamo compilation disabled for this mode.
 - `fsdp_activation_checkpointing` must stay `false` while `--gradient_checkpointing` is passed (the HF Trainer refuses both; TrainingArguments' own checkpointing is used because it also works under DDP).
-- **Liger** splits by trainer: the SFT Liger forward is DTensor-safe and works under FSDP2, the DPO fused loss is not — `aten.embedding.default got mixed torch.Tensor and DTensor` — so `trainer_apo.sh` forces `USE_LIGER_KERNEL=0` when `BACKEND=fsdp`.
+- **Liger** splits by trainer: the SFT Liger forward is DTensor-safe and works under FSDP2, the DPO fused loss is not — `aten.embedding.default got mixed torch.Tensor and DTensor` — so `dpo_trainer.sh` forces `USE_LIGER_KERNEL=0` when `BACKEND=fsdp`.
 - Every FSDP2 run warns `FSDP upcast of low precision parameters to fp32 ... may affect the precision of model checkpoints`. It is cosmetic in accelerate 1.13 (the upcast only rebinds a local variable); the exported `final/model.safetensors` stays BF16.
 - Without a `parallelism_config`, FSDP2 shards over the **whole job** (all nodes x GPUs), so a small model on many nodes turns every decoder layer into a cross-node all-gather. For e.g. a 3.7B model on 16 nodes DDP is usually faster; HSDP (shard per node, replicate across nodes) can be requested in the accelerate config:
   ```yaml

@@ -136,10 +136,12 @@ case "$BACKEND" in
     ddp)
         BACKEND_SUFFIX=""
         _default_accelerate_config="$workdir/llm-foundry/alignment/configs/.ddp_config.yaml"
+        _default_precompute_ref_log_probs="1"
         ;;
     fsdp)
         BACKEND_SUFFIX="-fsdp"
         _default_accelerate_config="$workdir/llm-foundry/alignment/configs/.fsdp_config.yaml"
+        _default_precompute_ref_log_probs="0"
         ;;
     *)
         echo "FATAL: BACKEND must be 'ddp' or 'fsdp' (got '$BACKEND')" >&2
@@ -165,7 +167,7 @@ export SHUFFLE_DATASET="1"
 export TRUNCATION_MODE="keep_start"     # TRL's forward-compatible value; "keep_end" is deprecated
 export BETA="0.1"                       # KL-style deviation from the reference model
 export LOSS_TYPE="apo_zero"             # "apo_zero", "sigmoid", "ipo", ... (trainer asserts)
-export PRECOMPUTE_REF_LOG_PROBS="1"     # "0" = re-run the reference model every step. Dropped automatically when the Liger kernel is selected.
+export PRECOMPUTE_REF_LOG_PROBS="${PRECOMPUTE_REF_LOG_PROBS:-$_default_precompute_ref_log_probs}" # "0" = score the reference during training
 export USE_LIGER_KERNEL="${USE_LIGER_KERNEL:-1}"   # fused DPO loss (DDP only; forced to "0" under BACKEND=fsdp, or when the router aux loss is enabled)
 export GRADIENT_CHECKPOINTING="0"       # trade compute for VRAM; the pre-flight below reads this
 export ATTN_IMPLEMENTATION="flash_attention_4"
@@ -215,7 +217,7 @@ if [ "$BACKEND" = "fsdp" ]; then
     echo "# [${SLURM_JOB_ID}] FSDP pre-flight: $ACCELERATE_CONFIG" >> "$out"
     # `0` = this template does NOT pass --gradient_checkpointing (see ARGS below), so
     # fsdp_activation_checkpointing would not collide with anything.
-    python3 - "$ACCELERATE_CONFIG" "$GRADIENT_CHECKPOINTING" dpo >> "$out" 2>&1 <<'PYEOF'
+    python3 - "$ACCELERATE_CONFIG" "$GRADIENT_CHECKPOINTING" "$REF_MODEL_PATH" "$PRECOMPUTE_REF_LOG_PROBS" >> "$out" 2>&1 <<'PYEOF'
 import sys
 
 try:
@@ -226,7 +228,7 @@ except ModuleNotFoundError:
         "accelerate, so this is probably not the venv that holds the trainers."
     )
 
-config_path, gradient_checkpointing, trainer = sys.argv[1], sys.argv[2] == "1", sys.argv[3]
+config_path, gradient_checkpointing, ref_model_path, precompute_ref_log_probs = sys.argv[1:]
 config = yaml.safe_load(open(config_path)) or {}
 fsdp = config.get("fsdp_config") or {}
 problems, warnings = [], []
@@ -250,17 +252,21 @@ if state_dict_type != "FULL_STATE_DICT":
         "FULL_STATE_DICT, so <checkpoint_dir>/final would end up empty."
     )
 
-if gradient_checkpointing and fsdp.get("fsdp_activation_checkpointing"):
+if gradient_checkpointing == "1" and fsdp.get("fsdp_activation_checkpointing"):
     problems.append(
         "fsdp_activation_checkpointing=true while the trainer passes --gradient_checkpointing: "
         "the HF Trainer refuses that pair. Keep fsdp_activation_checkpointing=false."
     )
 
-if trainer == "dpo" and fsdp.get("fsdp_cpu_ram_efficient_loading"):
+if fsdp.get("fsdp_cpu_ram_efficient_loading") and (version != 2 or not ref_model_path):
     problems.append(
-        "fsdp_cpu_ram_efficient_loading=true with the DPO trainer: the reference model is sharded "
-        "by TRL's prepare_fsdp, which never broadcasts rank 0's weights, so every other rank would "
-        "compute the reference log-probs from uninitialised parameters."
+        "DPO CPU RAM-efficient loading requires fsdp_version: 2 and a non-empty REF_MODEL_PATH."
+    )
+
+if version == 2 and precompute_ref_log_probs == "1":
+    problems.append(
+        "TRL cannot precompute reference log-probs from FSDP2 sharded weights. "
+        "Set PRECOMPUTE_REF_LOG_PROBS=0 to score the reference during training."
     )
 
 if not fsdp.get("fsdp_auto_wrap_policy"):
